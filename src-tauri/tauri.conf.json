@@ -30,6 +30,18 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "Vectra Contributors",
+    "homepage": "https://github.com/aCitywalker/vectra-proxy",
+    "copyright": "Copyright (c) 2026 Vectra Contributors (MIT License)",
+    "shortDescription": "Lightweight Windows Proxy Client",
+    "longDescription": "Vectra is a lightweight, minimalist Windows desktop proxy client built with Tauri 2, Vue 3, Rust, SQLite, and Mihomo.",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "licenses/VECTRA-MIT-LICENSE.txt",
+      "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
+      "../licenses/GPL-3.0.txt": "licenses/MIHOMO-GPL-3.0.txt",
+      "../licenses/WINTUN-LICENSE.txt": "licenses/WINTUN-LICENSE.txt"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,7 +53,12 @@
         "type": "downloadBootstrapper"
       },
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "startMenuFolder": "Vectra",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installerHooks": "windows/hooks.nsh"
       }
     }
   }

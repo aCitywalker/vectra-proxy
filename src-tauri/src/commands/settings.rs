@@ -1,5 +1,5 @@
 use crate::config::manager::ConfigManager;
-use crate::database::models::AppSettings;
+use crate::database::models::{AppSettings, BackupImportSummary};
 use crate::utils::error::{AppError, AppResult};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +38,22 @@ pub fn import_settings_file(
     src_path: String,
 ) -> AppResult<AppSettings> {
     mgr.import_settings_from_file(&PathBuf::from(src_path))
+}
+
+#[tauri::command]
+pub fn export_full_backup_file(
+    mgr: State<'_, Arc<ConfigManager>>,
+    dest_path: String,
+) -> AppResult<usize> {
+    mgr.export_full_backup_to_file(&PathBuf::from(dest_path))
+}
+
+#[tauri::command]
+pub fn import_full_backup_file(
+    mgr: State<'_, Arc<ConfigManager>>,
+    src_path: String,
+) -> AppResult<BackupImportSummary> {
+    mgr.import_full_backup_from_file(&PathBuf::from(src_path))
 }
 
 #[tauri::command]

@@ -249,6 +249,13 @@ export interface PersistedSettings {
   logLevel: LogLevel
 }
 
+export interface BackupImportSummary {
+  profilesRestored: number
+  selectionsRestored: number
+  remoteFallbackToLocal: number
+  settings: PersistedSettings
+}
+
 export interface AppSettings extends PersistedSettings {
   dataDir: string
   coreVersion: string

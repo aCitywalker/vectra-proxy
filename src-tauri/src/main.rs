@@ -10,5 +10,13 @@ fn main() {
         return;
     }
 
+    if std::env::args().any(|a| a == "--uninstall-cleanup") {
+        if let Err(err) = vectra_lib::run_cli_uninstall_cleanup() {
+            eprintln!("Vectra uninstall cleanup failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     vectra_lib::run()
 }

@@ -1,9 +1,9 @@
 # Vectra 系统架构设计文档（ARCHITECTURE）
 
 > **项目正式名称**：Vectra  
+> **发布版本**：v0.1.0（Phase 0–5 全部落地实现）  
 > **Git 仓库名称**：`vectra-proxy`  
-> **项目根目录**：`F:\personal\clash\vectra-proxy`  
-> **许可证边界**：Vectra 自有代码（MIT） ⇄ 独立进程接口 ⇄ Mihomo 代理内核（GPL-3.0）
+> **许可证边界**：Vectra 自有代码（MIT） ⇄ 独立进程接口（`127.0.0.1` REST / WebSocket + Windows Job Object） ⇄ Mihomo 代理内核（GPL-3.0）
 
 ---
 

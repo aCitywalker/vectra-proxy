@@ -71,6 +71,35 @@ pub fn run_cli_restore_proxy() -> Result<(), String> {
     Ok(())
 }
 
+/// Standalone installer/uninstaller cleanup CLI (`Vectra.exe --uninstall-cleanup`):
+/// safely stops ONLY Vectra's own Mihomo process, restores Vectra-owned Windows system proxy
+/// to its pre-Vectra snapshot, and removes Vectra's Wintun virtual adapter without touching
+/// user subscriptions or database files.
+pub fn run_cli_uninstall_cleanup() -> Result<(), String> {
+    let app_data = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .map_err(|e| format!("无法读取 APPDATA 环境变量: {e}"))?;
+    let root = app_data.join("app.vectra.proxy");
+    if !root.exists() {
+        return Ok(());
+    }
+    let paths = DataPaths::from_root(&root).map_err(|e| e.to_string())?;
+    if paths.db_path.exists() {
+        if let Ok(db) = Database::open(&paths.db_path) {
+            let db = Arc::new(db);
+            let proc_mgr = crate::proxy::process::MihomoProcessManager::new(Arc::clone(&db), paths);
+            let _ = proc_mgr.cleanup_stale_process();
+            let sp_mgr = SystemProxyManager::new(db);
+            let _ = sp_mgr.disable_if_owned();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::platform::windows::tun::cleanup_stale_vectra_tun_phantom();
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let launch_silent = std::env::args().any(|a| a == "--silent");
@@ -205,6 +234,8 @@ pub fn run() {
             commands::settings::reset_settings,
             commands::settings::export_settings_file,
             commands::settings::import_settings_file,
+            commands::settings::export_full_backup_file,
+            commands::settings::import_full_backup_file,
             commands::settings::get_data_dir,
             commands::settings::open_data_dir,
             commands::selections::get_proxy_selections,

@@ -1,8 +1,9 @@
 use crate::config::downloader::{SubscriptionDownloader, MAX_SUBSCRIPTION_BYTES};
 use crate::config::yaml_parser::parse_and_validate_clash_yaml;
 use crate::database::models::{
-    AppSettings, OperationLogEntry, ParsedProxyGroup, ParsedProxyNode, ProfileDto,
-    ProfileNodesPreview, ProfileRecord, SettingsExportBundle,
+    AppSettings, BackupImportSummary, BackupProfileEntry, FullBackupBundle, OperationLogEntry,
+    ParsedProxyGroup, ParsedProxyNode, ProfileDto, ProfileNodesPreview, ProfileRecord,
+    SettingsExportBundle,
 };
 use crate::database::{
     logs_repo, profiles_repo, selections_repo, settings_repo, DataPaths, Database,
@@ -520,6 +521,327 @@ impl ConfigManager {
         Ok(bundle.settings)
     }
 
+    /// Exports a full versioned Vectra backup bundle (settings + profiles + YAML + selections).
+    /// Sensitive remote subscription URLs are NEVER written in plaintext; only Windows DPAPI
+    /// ciphertext (hex) and redacted display URLs are stored.
+    pub fn export_full_backup_to_file(&self, dest_path: &Path) -> AppResult<usize> {
+        let settings = self.get_settings()?;
+        let records = profiles_repo::list_profiles(&self.db)?;
+
+        let mut backup_profiles = Vec::with_capacity(records.len());
+        let mut selections_map = HashMap::new();
+
+        for rec in &records {
+            let yaml_path = self.paths.profile_yaml_path(&rec.file_name);
+            let yaml_content = fs::read_to_string(&yaml_path).map_err(|e| {
+                AppError::with_detail(
+                    "BACKUP_YAML_READ_FAILED",
+                    format!("导出订阅「{}」的配置文件失败", rec.name),
+                    e.to_string(),
+                )
+            })?;
+
+            let dpapi_hex = rec.url_encrypted.as_ref().map(|bytes| bytes_to_hex(bytes));
+            backup_profiles.push(BackupProfileEntry {
+                id: rec.id.clone(),
+                name: rec.name.clone(),
+                source_type: rec.source_type.clone(),
+                url_masked: rec.url_masked.clone(),
+                url_hash: rec.url_hash.clone(),
+                url_protected_dpapi_hex: dpapi_hex,
+                yaml_content,
+                is_active: rec.is_active,
+                updated_at: rec.updated_at,
+                created_at: rec.created_at,
+            });
+
+            let sel = selections_repo::get_selections(&self.db, &rec.id)?;
+            if !sel.is_empty() {
+                selections_map.insert(rec.id.clone(), sel);
+            }
+        }
+
+        let count = backup_profiles.len();
+        let bundle = FullBackupBundle {
+            format: "vectra-backup".to_string(),
+            schema_version: 1,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            exported_at: Utc::now().timestamp_millis(),
+            settings,
+            profiles: backup_profiles,
+            selections: selections_map,
+        };
+
+        let pretty = serde_json::to_string_pretty(&bundle).map_err(|e| {
+            AppError::with_detail("BACKUP_SERIALIZE_FAILED", "序列化完整备份失败", e.to_string())
+        })?;
+        write_file_atomically(dest_path, pretty.as_bytes())?;
+        let _ = logs_repo::append_log(
+            &self.db,
+            "info",
+            "app",
+            &format!("已导出 Vectra 完整配置备份（包含 {count} 个订阅，敏感地址已加密保护）"),
+        );
+        Ok(count)
+    }
+
+    /// Validates and atomically imports a full versioned Vectra backup bundle.
+    /// Any validation or I/O error leaves all existing profiles, settings, and selections intact.
+    pub fn import_full_backup_from_file(&self, src_path: &Path) -> AppResult<BackupImportSummary> {
+        let raw = fs::read_to_string(src_path).map_err(|e| {
+            AppError::with_detail("BACKUP_READ_FAILED", "无法读取完整备份文件", e.to_string())
+        })?;
+        if raw.len() > MAX_SUBSCRIPTION_BYTES * 8 {
+            return Err(AppError::new(
+                "BACKUP_TOO_LARGE",
+                "备份文件体积超出安全限制，已中止导入（现有配置未受影响）",
+            ));
+        }
+
+        let bundle: FullBackupBundle = serde_json::from_str(&raw).map_err(|e| {
+            AppError::with_detail(
+                "BACKUP_FORMAT_INVALID",
+                "文件不是有效的 Vectra 完整备份格式（现有配置未受影响）",
+                e.to_string(),
+            )
+        })?;
+
+        if bundle.format != "vectra-backup" {
+            return Err(AppError::new(
+                "BACKUP_FORMAT_MISMATCH",
+                "不支持的备份文件标识（现有配置未受影响）",
+            ));
+        }
+        if bundle.schema_version != 1 {
+            return Err(AppError::new(
+                "BACKUP_VERSION_UNSUPPORTED",
+                format!(
+                    "不支持的备份格式版本 v{}（当前支持 v1，现有配置未受影响）",
+                    bundle.schema_version
+                ),
+            ));
+        }
+
+        bundle
+            .settings
+            .validate()
+            .map_err(|msg| AppError::new("BACKUP_SETTINGS_INVALID", format!("{msg}（现有配置未受影响）")))?;
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut prepared_records: Vec<ProfileRecord> = Vec::with_capacity(bundle.profiles.len());
+        let mut prepared_yamls: Vec<(String, String)> = Vec::with_capacity(bundle.profiles.len());
+        let mut remote_fallback_to_local = 0usize;
+
+        for entry in &bundle.profiles {
+            let clean_id = entry.id.trim();
+            let clean_name = entry.name.trim();
+            if clean_id.is_empty()
+                || clean_id.contains(['/', '\\', '.', ':'])
+                || clean_name.is_empty()
+            {
+                return Err(AppError::new(
+                    "BACKUP_PROFILE_INVALID",
+                    "备份包含无效的订阅 ID 或名称，已取消导入（现有配置未受影响）",
+                ));
+            }
+            if !seen_ids.insert(clean_id.to_string()) {
+                return Err(AppError::new(
+                    "BACKUP_DUPLICATE_ID",
+                    "备份中存在重复的订阅 ID，已取消导入（现有配置未受影响）",
+                ));
+            }
+            if !matches!(entry.source_type.as_str(), "remote" | "local") {
+                return Err(AppError::new(
+                    "BACKUP_SOURCE_TYPE_INVALID",
+                    "备份包含未知的订阅来源类型，已取消导入（现有配置未受影响）",
+                ));
+            }
+            if entry.yaml_content.trim().is_empty() {
+                return Err(AppError::new(
+                    "BACKUP_YAML_EMPTY",
+                    format!("备份中订阅「{clean_name}」的配置内容为空，已取消导入（现有配置未受影响）"),
+                ));
+            }
+
+            let parsed = parse_and_validate_clash_yaml(&entry.yaml_content).map_err(|e| {
+                AppError::with_detail(
+                    "BACKUP_YAML_INVALID",
+                    format!("备份中订阅「{clean_name}」的 YAML 校验失败，已取消导入（现有配置未受影响）"),
+                    e.message,
+                )
+            })?;
+
+            let mut source_type = entry.source_type.clone();
+            let mut url_encrypted: Option<Vec<u8>> = None;
+            let mut url_hash = entry.url_hash.clone();
+            let mut url_masked = entry.url_masked.clone();
+
+            if source_type == "remote" {
+                let decrypted_ok = match &entry.url_protected_dpapi_hex {
+                    Some(hex_str) => {
+                        let cipher = hex_to_bytes(hex_str).map_err(|_| {
+                            AppError::new(
+                                "BACKUP_CIPHER_CORRUPT",
+                                format!("订阅「{clean_name}」的加密地址损坏，已取消导入（现有配置未受影响）"),
+                            )
+                        })?;
+                        if self.secrets.decrypt(&cipher).is_ok() {
+                            url_encrypted = Some(cipher);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                };
+
+                if !decrypted_ok {
+                    // Cross-machine / different Windows account restore: preserve working YAML safely as local profile!
+                    source_type = "local".to_string();
+                    url_encrypted = None;
+                    url_hash = None;
+                    url_masked = None;
+                    remote_fallback_to_local += 1;
+                }
+            } else {
+                url_hash = None;
+                url_masked = None;
+            }
+
+            let groups_json = serde_json::to_string(&parsed.groups).unwrap_or_else(|_| "[]".into());
+            let nodes_json = serde_json::to_string(&parsed.nodes).unwrap_or_else(|_| "[]".into());
+            let file_name = format!("{clean_id}.yaml");
+
+            prepared_records.push(ProfileRecord {
+                id: clean_id.to_string(),
+                name: clean_name.to_string(),
+                source_type,
+                url_encrypted,
+                url_hash,
+                url_masked,
+                file_name: file_name.clone(),
+                node_count: parsed.nodes.len() as i64,
+                proxy_groups_json: groups_json,
+                nodes_json,
+                is_active: entry.is_active,
+                status: "success".to_string(),
+                last_error: None,
+                updated_at: entry.updated_at,
+                created_at: entry.created_at,
+            });
+            prepared_yamls.push((file_name, entry.yaml_content.clone()));
+        }
+
+        // Ensure at most one active profile (and at least one if non-empty)
+        if !prepared_records.is_empty() {
+            let mut saw_active = false;
+            for rec in &mut prepared_records {
+                if rec.is_active && !saw_active {
+                    saw_active = true;
+                } else {
+                    rec.is_active = false;
+                }
+            }
+            if !saw_active {
+                prepared_records[0].is_active = true;
+            }
+        }
+
+        // Filter and validate selections against imported profile IDs
+        let mut valid_selections: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for (pid, groups) in &bundle.selections {
+            if !seen_ids.contains(pid) {
+                continue;
+            }
+            let mut clean_groups = HashMap::new();
+            for (g, n) in groups {
+                if g.trim().is_empty() || n.trim().is_empty() {
+                    return Err(AppError::new(
+                        "BACKUP_SELECTION_INVALID",
+                        "备份中的节点选择记录包含空字段，已取消导入（现有配置未受影响）",
+                    ));
+                }
+                clean_groups.insert(g.clone(), n.clone());
+            }
+            if !clean_groups.is_empty() {
+                valid_selections.insert(pid.clone(), clean_groups);
+            }
+        }
+
+        // Capture existing YAML filenames before committing so obsolete ones can be pruned AFTER success
+        let old_files: std::collections::HashSet<String> = profiles_repo::list_profiles(&self.db)?
+            .into_iter()
+            .map(|p| p.file_name)
+            .collect();
+        let new_files: std::collections::HashSet<String> =
+            prepared_yamls.iter().map(|(f, _)| f.clone()).collect();
+
+        // Stage every new YAML file to a temporary path FIRST to verify disk writability
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(prepared_yamls.len());
+        for (file_name, content) in &prepared_yamls {
+            let dest = self.paths.profile_yaml_path(file_name);
+            let tmp = dest.with_file_name(format!("{file_name}.{}.restore.tmp", Uuid::new_v4()));
+            if let Err(e) = fs::write(&tmp, content.as_bytes()) {
+                for (t, _) in &staged {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(AppError::with_detail(
+                    "BACKUP_STAGE_WRITE_FAILED",
+                    "写入临时恢复文件失败，现有配置未受影响",
+                    e.to_string(),
+                ));
+            }
+            staged.push((tmp, dest));
+        }
+
+        // Commit ALL DB changes inside ONE atomic SQLite transaction
+        let selections_restored = match profiles_repo::replace_all_from_backup(
+            &self.db,
+            &bundle.settings,
+            &prepared_records,
+            &valid_selections,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                for (t, _) in &staged {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(e);
+            }
+        };
+
+        // Swap staged YAML files into place
+        for (tmp, dest) in staged {
+            if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            let _ = fs::rename(&tmp, &dest);
+        }
+
+        // Clean up obsolete old YAML files no longer referenced
+        for old in old_files.difference(&new_files) {
+            let _ = fs::remove_file(self.paths.profile_yaml_path(old));
+        }
+
+        let _ = logs_repo::append_log(
+            &self.db,
+            "info",
+            "app",
+            &format!(
+                "已从完整备份恢复 {} 个订阅、{} 条节点选择与用户设置",
+                prepared_records.len(),
+                selections_restored
+            ),
+        );
+
+        Ok(BackupImportSummary {
+            profiles_restored: prepared_records.len(),
+            selections_restored,
+            remote_fallback_to_local,
+            settings: bundle.settings,
+        })
+    }
+
     // --- Proxy Selections (persisted for Phase 3 Mihomo sync) ---
 
     pub fn save_proxy_selection(
@@ -626,4 +948,28 @@ fn write_file_atomically(dest: &Path, data: &[u8]) -> AppResult<()> {
             AppError::with_detail("FILE_RENAME_FAILED", "保存配置文件失败", e.to_string())
         })
     }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, ()> {
+    let s = hex.trim();
+    if s.len() % 2 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let raw = s.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or(())?;
+        let lo = (pair[1] as char).to_digit(16).ok_or(())?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
 }

@@ -4,6 +4,7 @@ import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plug
 import type {
   AppErrorPayload,
   AppMeta,
+  BackupImportSummary,
   BatchUpdateSummary,
   ConnectionStateSnapshot,
   CoreInstallInfo,
@@ -25,7 +26,7 @@ import type {
 const FALLBACK_META: AppMeta = {
   name: 'Vectra',
   version: '0.1.0',
-  phase: 'Phase 4 · Windows 系统集成',
+  phase: '正式版',
   dataMode: 'live',
   os: 'windows',
   arch: 'x86_64',
@@ -137,6 +138,14 @@ export async function apiExportSettingsFile(destPath: string): Promise<void> {
 
 export async function apiImportSettingsFile(srcPath: string): Promise<PersistedSettings> {
   return invoke<PersistedSettings>('import_settings_file', { srcPath })
+}
+
+export async function apiExportFullBackupFile(destPath: string): Promise<number> {
+  return invoke<number>('export_full_backup_file', { destPath })
+}
+
+export async function apiImportFullBackupFile(srcPath: string): Promise<BackupImportSummary> {
+  return invoke<BackupImportSummary>('import_full_backup_file', { srcPath })
 }
 
 export async function apiGetDataDir(): Promise<string> {
@@ -349,6 +358,24 @@ export async function pickImportSettingsFile(): Promise<string | null> {
     title: '导入 Vectra 用户设置备份',
     multiple: false,
     filters: [{ name: 'Vectra 设置备份 (JSON)', extensions: ['json'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function pickExportFullBackupPath(): Promise<string | null> {
+  const path = await saveFileDialog({
+    title: '导出 Vectra 完整配置备份（订阅 + 节点选择 + 设置）',
+    defaultPath: 'vectra-full-backup-v1.json',
+    filters: [{ name: 'Vectra 完整备份 (JSON)', extensions: ['json'] }],
+  })
+  return path ?? null
+}
+
+export async function pickImportFullBackupFile(): Promise<string | null> {
+  const selected = await openFileDialog({
+    title: '选择 Vectra 完整配置备份文件',
+    multiple: false,
+    filters: [{ name: 'Vectra 完整备份 (JSON)', extensions: ['json'] }],
   })
   return typeof selected === 'string' ? selected : null
 }

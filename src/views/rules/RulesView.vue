@@ -37,6 +37,8 @@ const modeOptions: Array<{
   },
 ]
 
+const MAX_VISIBLE_RULES = 300
+
 const filteredRules = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   if (!q) return store.rules
@@ -47,6 +49,8 @@ const filteredRules = computed(() => {
       r.target.toLowerCase().includes(q),
   )
 })
+
+const visibleRules = computed(() => filteredRules.value.slice(0, MAX_VISIBLE_RULES))
 </script>
 
 <template>
@@ -126,7 +130,7 @@ const filteredRules = computed(() => {
       </div>
       <div v-else class="divide-y divide-[var(--border-subtle)]">
         <div
-          v-for="rule in filteredRules"
+          v-for="rule in visibleRules"
           :key="rule.id"
           class="grid grid-cols-12 items-center gap-2 px-5 py-2.5 text-xs"
         >
@@ -148,6 +152,12 @@ const filteredRules = computed(() => {
               {{ rule.target }}
             </span>
           </span>
+        </div>
+        <div
+          v-if="filteredRules.length > MAX_VISIBLE_RULES"
+          class="bg-[var(--bg-canvas)] px-5 py-2.5 text-center text-[11px] text-[var(--text-muted)]"
+        >
+          已展示前 {{ MAX_VISIBLE_RULES }} 条（共 {{ filteredRules.length }} 条），可使用上方搜索框快速筛选
         </div>
       </div>
     </section>

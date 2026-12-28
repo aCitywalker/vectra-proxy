@@ -91,7 +91,7 @@ async function confirmDelete() {
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">订阅管理</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          已接入真实 SQLite 存储与 Windows DPAPI 加密，订阅凭据默认脱敏展示
+          管理远程订阅与本地配置文件，订阅地址经 Windows DPAPI 加密存储并默认脱敏显示
         </p>
       </div>
 

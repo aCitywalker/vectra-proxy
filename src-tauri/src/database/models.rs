@@ -149,6 +149,48 @@ pub struct SettingsExportBundle {
     pub settings: AppSettings,
 }
 
+/// Full versioned Vectra backup bundle (profiles + settings + proxy selections).
+/// Sensitive remote subscription URLs are NEVER exported in plaintext; they are exported
+/// exclusively as DPAPI ciphertext hex (`urlProtectedDpapiHex`) plus redacted display URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupProfileEntry {
+    pub id: String,
+    pub name: String,
+    pub source_type: String,
+    #[serde(default)]
+    pub url_masked: Option<String>,
+    #[serde(default)]
+    pub url_hash: Option<String>,
+    #[serde(default)]
+    pub url_protected_dpapi_hex: Option<String>,
+    pub yaml_content: String,
+    pub is_active: bool,
+    pub updated_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullBackupBundle {
+    pub format: String,
+    pub schema_version: u32,
+    pub app_version: String,
+    pub exported_at: i64,
+    pub settings: AppSettings,
+    pub profiles: Vec<BackupProfileEntry>,
+    pub selections: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupImportSummary {
+    pub profiles_restored: usize,
+    pub selections_restored: usize,
+    pub remote_fallback_to_local: usize,
+    pub settings: AppSettings,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationLogEntry {

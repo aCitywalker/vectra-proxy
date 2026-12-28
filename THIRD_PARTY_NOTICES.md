@@ -1,46 +1,56 @@
 # Third-Party Notices & Open-Source Attribution
 
-Vectra's own source code in this repository is licensed under the **MIT License** (see `LICENSE`).
+Vectra's own source code in this repository is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 
-Vectra integrates or distributes certain independent third-party components under their own respective licenses. None of the GPL-licensed source code below is copied into, merged with, or statically/dynamically linked into Vectra's MIT-licensed modules.
+Vectra integrates or references independent third-party components under their own respective licenses. None of the GPL-licensed source code below is copied into, merged with, or statically/dynamically linked into Vectra's MIT-licensed modules.
 
 ---
 
-## 1. Independent External Proxy Core
+## 1. Automated Dependency Audit Summary (v0.1.0)
+
+- **Rust Backend (`src-tauri`, Windows `x86_64-pc-windows-msvc` target)**: Audited via `cargo metadata --filter-platform x86_64-pc-windows-msvc --offline` across all **340** resolved crates — **0 GPL / LGPL / AGPL crates** found. All crates use MIT, Apache-2.0, BSD, ISC, Zlib, or compatible permissive licenses.
+- **Frontend (`package.json`)**: All direct runtime dependencies (`vue`, `vue-router`, `pinia`, `lucide-vue-next`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `@tauri-apps/plugin-opener`) use MIT, Apache-2.0, or ISC licenses.
+
+---
+
+## 2. Independent External Proxy Core
 
 ### Mihomo (MetaCubeX)
-- **Role**: Independent external proxy engine process communicating with Vectra exclusively over local loopback HTTP/WebSocket APIs.
-- **License**: GNU General Public License v3.0 (GPL-3.0) — full license text bundled at `licenses/GPL-3.0.txt`.
+- **Role**: Independent external proxy engine process communicating with Vectra exclusively over local loopback (`127.0.0.1`) HTTP/WebSocket APIs.
+- **License**: GNU General Public License v3.0 (GPL-3.0) — full license text bundled at [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt) (and copied to `<INSTALL_DIR>\licenses\MIHOMO-GPL-3.0.txt` by the Windows installer).
 - **Pinned Official Release**: `v1.19.36` (`mihomo-windows-amd64-compatible-v1.19.36.zip`)
 - **Official Zip SHA-256**: `db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609`
 - **Extracted Binary SHA-256**: `b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b`
 - **Upstream Repository & Corresponding Source Code**: https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36
 - **Distribution Notice**:
-  - Vectra uses only unmodified official upstream releases of the binary stored inside Vectra's private user data directory (`%APPDATA%\app.vectra.proxy\core\mihomo.exe`).
-  - Full GPL-3.0 license text is included in `licenses/GPL-3.0.txt`.
+  - Vectra's MIT Windows installer (`Vectra-0.1.0-x64-setup.exe`) does NOT embed or statically link the GPL binary; users download the unmodified official release on demand (SHA-256 verified) or import it manually into `%APPDATA%\app.vectra.proxy\core\mihomo.exe`.
+  - Full GPL-3.0 license text is included in both the repository and the Windows installation directory.
   - Users can obtain the exact corresponding source code from the upstream release tag above, and Vectra imposes no technical restriction preventing users from replacing the external core binary.
-- **Naming Notice**: Vectra is an independent project and is not affiliated with or endorsed by MetaCubeX. In accordance with upstream downstream naming guidelines, Vectra's brand, repository (`vectra-proxy`), and product identifiers do not contain the upstream core's name.
+- **Naming Notice**: Vectra is an independent project and is not affiliated with or endorsed by MetaCubeX. In accordance with upstream downstream naming guidelines, Vectra's brand, repository (`vectra-proxy`), installer (`Vectra-0.1.0-x64-setup.exe`), and virtual adapter (`Vectra`) do not contain the upstream core's name.
 
 ---
 
-## 2. Optional Windows TUN Driver Library
+## 3. Optional Windows TUN Driver Library
 
 ### Wintun (WireGuard LLC)
-- **Role**: Official signed Windows Layer-3 TUN driver library (`wintun.dll`), used solely through its public C API by the external proxy core when TUN mode is enabled.
+- **Role**: Official signed Windows Layer-3 TUN driver library (`wintun.dll`), invoked solely via its public C API by the external proxy core when TUN mode is enabled.
 - **Pinned Official Release**: `0.14.1` (`wintun-0.14.1.zip`, `bin/amd64/wintun.dll`)
 - **Official Zip SHA-256**: `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`
-- **License**: WireGuard Prebuilt Binary Distribution License (`licenses/WINTUN-LICENSE.txt`)
+- **License**: WireGuard Prebuilt Binary Distribution License ([licenses/WINTUN-LICENSE.txt](licenses/WINTUN-LICENSE.txt), bundled in installer as `licenses\WINTUN-LICENSE.txt`).
 - **Upstream Website**: https://www.wintun.net/
-- **Distribution Notice**: Only unmodified official signed binaries from WireGuard LLC are used, verified by SHA-256 before installation.
 
 ---
 
-## 3. Core Frameworks & Libraries (MIT / Apache-2.0 / ISC / Public Domain)
+## 4. Direct Rust & Frontend Frameworks / Libraries
 
-A complete automated license inventory for all Rust crates and npm/pnpm packages will be maintained and verified prior to every release (see `docs/DEPENDENCIES_AND_LICENSES.md`):
-
-- **Tauri 2** & official Tauri plugins — MIT / Apache-2.0
-- **Vue 3**, **Vue Router**, **Pinia**, **Vite**, **Tailwind CSS** — MIT
-- **Lucide Icons** (`lucide-vue-next`) — ISC
-- **SQLite** (via `rusqlite` bundled) — Public Domain / MIT
-- **Tokio**, **Reqwest**, **Serde**, **windows-sys**, **Tracing** — MIT / Apache-2.0
+| Component | Version (v0.1.0) | License |
+|---|---|---|
+| `tauri` & official plugins (`autostart`, `dialog`, `opener`, `single-instance`) | `2.13.1` / `2.x` | Apache-2.0 OR MIT |
+| `rusqlite` (bundled SQLite) | `0.32.1` | MIT (SQLite: Public Domain) |
+| `tokio` / `tokio-tungstenite` / `futures-util` | `1.55.1` / `0.26.2` / `0.3.34` | MIT / Apache-2.0 |
+| `reqwest` (`rustls-tls-native-roots`) | `0.12.28` | MIT OR Apache-2.0 |
+| `serde` / `serde_json` / `serde_yaml_ng` | `1.0.230` / `1.0.157` / `0.10.0` | MIT OR Apache-2.0 |
+| `windows-sys` / `winreg` | `0.61.2` / `0.56.0` | MIT OR Apache-2.0 |
+| `sha2` / `uuid` / `chrono` / `url` / `urlencoding` / `zip` | `0.11` / `1.x` / `0.4` / `2.x` | MIT / Apache-2.0 |
+| `vue` / `vue-router` / `pinia` / `tailwindcss` / `vite` | `3.5.48` / `4.6.5` / `3.0.4` / `4.x` / `6.x` | MIT |
+| `lucide-vue-next` | `0.511.0` | ISC |

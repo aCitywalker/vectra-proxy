@@ -2,7 +2,7 @@
 
 > **Vectra 自有代码许可证（已定案）**：**MIT License**  
 > **代理内核许可证**：**GPL-3.0**（Mihomo，保持原许可证不变，仅作为独立外部进程集成）  
-> **最后更新**：Phase 0 定案版
+> **最后更新**：v0.1.0 正式版审计通过（`cargo metadata --filter-platform x86_64-pc-windows-msvc` 实测全部 340 个 Rust Crate 零 GPL/LGPL/AGPL 依赖）
 
 ---
 

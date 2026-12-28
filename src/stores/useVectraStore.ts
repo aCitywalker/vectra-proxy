@@ -32,6 +32,7 @@ import {
   apiDeleteProfile,
   apiDisconnectProxy,
   apiEditProfile,
+  apiExportFullBackupFile,
   apiExportSettingsFile,
   apiGetAutostartEnabled,
   apiGetConnectionState,
@@ -47,6 +48,7 @@ import {
   apiGetSystemProxyStatus,
   apiGetTrafficSnapshot,
   apiGetTunEnvironment,
+  apiImportFullBackupFile,
   apiImportLocalProfile,
   apiImportSettingsFile,
   apiInstallLocalCore,
@@ -78,7 +80,9 @@ import {
   onCoreLog,
   onStateChanged,
   onTrafficTick,
+  pickExportFullBackupPath,
   pickExportSettingsPath,
+  pickImportFullBackupFile,
   pickImportSettingsFile,
   pickLocalCoreFile,
   pickLocalYamlFile,
@@ -128,7 +132,7 @@ export const useVectraStore = defineStore('vectra', () => {
   const appMeta = ref<AppMeta>({
     name: 'Vectra',
     version: '0.1.0',
-    phase: 'Phase 4 · Windows 系统集成',
+    phase: '正式版',
     dataMode: 'live',
     os: 'windows',
     arch: 'x86_64',
@@ -1177,6 +1181,60 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
+  async function exportFullBackup() {
+    if (!isTauriRuntime() || settingsBusy.value) return
+    try {
+      const dest = await pickExportFullBackupPath()
+      if (!dest) return
+      settingsBusy.value = true
+      const count = await apiExportFullBackupFile(dest)
+      await refreshLogsFromBackend()
+      pushToast(
+        `完整配置备份已导出（含 ${count} 个订阅、节点选择与设置，敏感地址已加密保护）`,
+        'success',
+      )
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '导出完整备份失败'), 'error')
+    } finally {
+      settingsBusy.value = false
+    }
+  }
+
+  async function importFullBackup() {
+    if (!isTauriRuntime() || settingsBusy.value) return
+    try {
+      const src = await pickImportFullBackupFile()
+      if (!src) return
+      settingsBusy.value = true
+      const wasConnected = status.value === 'Connected'
+      if (wasConnected) {
+        const stopped = await apiDisconnectProxy()
+        applyStateSnapshot(stopped)
+      }
+      const summary = await apiImportFullBackupFile(src)
+      settings.value = {
+        ...settings.value,
+        ...summary.settings,
+      }
+      proxyMode.value = summary.settings.proxyMode
+      applyThemeDom(summary.settings.theme)
+      profiles.value = await apiListProfiles()
+      await Promise.all([loadOfflineProfileNodes(), refreshLogsFromBackend()])
+      const extra =
+        summary.remoteFallbackToLocal > 0
+          ? `（其中 ${summary.remoteFallbackToLocal} 个远程订阅因跨设备导入已安全转为本地配置，YAML 节点均完整保留）`
+          : ''
+      pushToast(
+        `完整备份已恢复：${summary.profilesRestored} 个订阅、${summary.selectionsRestored} 条节点选择与用户设置${extra}`,
+        'success',
+      )
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '导入完整备份失败（原配置未受影响）'), 'error')
+    } finally {
+      settingsBusy.value = false
+    }
+  }
+
   async function resetSettings() {
     if (isTauriRuntime()) {
       settingsBusy.value = true
@@ -1286,6 +1344,8 @@ export const useVectraStore = defineStore('vectra', () => {
     openDataDirectory,
     exportSettingsBackup,
     importSettingsBackup,
+    exportFullBackup,
+    importFullBackup,
     resetSettings,
   }
 })

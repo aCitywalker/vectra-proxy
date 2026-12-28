@@ -264,3 +264,82 @@ pub fn delete_profile(db: &Database, id: &str) -> AppResult<ProfileRecord> {
 
     Ok(existing)
 }
+
+/// Atomically replaces settings, profiles, and proxy_selections inside ONE SQLite transaction.
+/// If any statement fails, SQLite rolls back automatically leaving existing data untouched.
+pub fn replace_all_from_backup(
+    db: &Database,
+    settings: &crate::database::models::AppSettings,
+    profiles: &[ProfileRecord],
+    selections: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> AppResult<usize> {
+    let settings_json = serde_json::to_string(settings).map_err(|e| {
+        AppError::with_detail("BACKUP_SETTINGS_SER_FAILED", "序列化备份设置失败", e.to_string())
+    })?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let mut conn = db.lock()?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| AppError::with_detail("DB_TX_FAILED", "启动备份恢复事务失败", e.to_string()))?;
+
+    tx.execute(
+        "INSERT INTO settings (key, value_json, updated_at)
+         VALUES ('app_settings', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![settings_json, now],
+    )
+    .map_err(|e| AppError::with_detail("DB_WRITE_FAILED", "恢复用户设置失败", e.to_string()))?;
+
+    tx.execute("DELETE FROM proxy_selections", [])
+        .map_err(|e| AppError::with_detail("DB_DELETE_FAILED", "清理旧节点选择记录失败", e.to_string()))?;
+    tx.execute("DELETE FROM profiles", [])
+        .map_err(|e| AppError::with_detail("DB_DELETE_FAILED", "清理旧订阅记录失败", e.to_string()))?;
+
+    for record in profiles {
+        tx.execute(
+            "INSERT INTO profiles (
+                id, name, source_type, url_encrypted, url_hash, url_masked,
+                file_name, node_count, proxy_groups_json, nodes_json,
+                is_active, status, last_error, updated_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                record.id,
+                record.name,
+                record.source_type,
+                record.url_encrypted,
+                record.url_hash,
+                record.url_masked,
+                record.file_name,
+                record.node_count,
+                record.proxy_groups_json,
+                record.nodes_json,
+                if record.is_active { 1 } else { 0 },
+                record.status,
+                record.last_error,
+                record.updated_at,
+                record.created_at,
+            ],
+        )
+        .map_err(|e| AppError::with_detail("DB_INSERT_FAILED", "恢复订阅记录失败", e.to_string()))?;
+    }
+
+    let mut sel_count = 0usize;
+    for (profile_id, group_map) in selections {
+        for (group_name, selected_node) in group_map {
+            tx.execute(
+                "INSERT INTO proxy_selections (profile_id, group_name, selected_node, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![profile_id, group_name, selected_node, now],
+            )
+            .map_err(|e| {
+                AppError::with_detail("DB_INSERT_FAILED", "恢复节点选择记录失败", e.to_string())
+            })?;
+            sel_count += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| AppError::with_detail("DB_TX_COMMIT_FAILED", "提交备份恢复事务失败", e.to_string()))?;
+    Ok(sel_count)
+}

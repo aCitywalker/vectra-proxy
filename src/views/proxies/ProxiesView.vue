@@ -174,9 +174,10 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
 
         <button
           type="button"
-          class="tabular-nums inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+          :disabled="store.status !== 'Connected' || node.delayStatus === 'testing'"
+          class="tabular-nums inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-55"
           :class="delayDisplay(node).colorClass"
-          title="点击单独测试该节点延迟"
+          :title="store.status === 'Connected' ? '点击单独测试该节点延迟' : '启动代理连接后可测速'"
           @click.stop="currentGroup && store.testSingleNodeDelay(currentGroup.name, node.name)"
         >
           <Loader2 v-if="node.delayStatus === 'testing'" class="h-3 w-3 animate-spin" />

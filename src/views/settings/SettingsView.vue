@@ -11,23 +11,13 @@ import {
 } from 'lucide-vue-next'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import { useVectraStore } from '@/stores/useVectraStore'
-import type { LanguagePreference, LogLevel, ThemePreference } from '@/types'
+import type { LogLevel, ThemePreference } from '@/types'
 
 const store = useVectraStore()
 
 async function onThemeChange(theme: ThemePreference) {
   await store.applyTheme(theme)
   store.pushToast('主题外观已保存', 'success')
-}
-
-async function onLanguageChange(event: Event) {
-  const val = (event.target as HTMLSelectElement).value as LanguagePreference
-  store.settings.language = val
-  await store.persistSettings(true)
-  store.pushToast(
-    val === 'zh-CN' ? '语言设置已保存：简体中文' : '语言偏好已保存：English（界面多语言后续完善）',
-    'info',
-  )
 }
 
 async function onLogLevelChange(event: Event) {
@@ -63,7 +53,7 @@ function handleConfigCheck() {
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">设置</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          所有设置已接入本地 SQLite 持久化，重启软件自动恢复
+          管理外观、Windows 系统代理、TUN 虚拟网卡、内核维护与配置备份
         </p>
       </div>
       <div
@@ -112,16 +102,11 @@ function handleConfigCheck() {
         <div class="flex items-center justify-between px-5 py-3.5">
           <div>
             <div class="text-sm text-[var(--text-primary)]">界面语言</div>
-            <div class="text-xs text-[var(--text-muted)]">选择界面显示语言</div>
+            <div class="text-xs text-[var(--text-muted)]">当前正式版默认使用统一简体中文界面</div>
           </div>
-          <select
-            :value="store.settings.language"
-            class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            @change="onLanguageChange"
-          >
-            <option value="zh-CN">简体中文</option>
-            <option value="en-US">English</option>
-          </select>
+          <span class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
+            简体中文
+          </span>
         </div>
 
         <div class="flex items-center justify-between px-5 py-3.5">
@@ -292,40 +277,21 @@ function handleConfigCheck() {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 gap-4 px-5 py-4 sm:grid-cols-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <div>
-            <label class="block text-xs text-[var(--text-muted)]">混合端口（HTTP + SOCKS）</label>
-            <input
-              v-model.number="store.settings.mixedPort"
-              type="number"
-              min="1024"
-              max="65535"
-              class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              @blur="onPortBlur"
-            />
+            <div class="text-sm text-[var(--text-primary)]">本地代理混合端口（HTTP + SOCKS5）</div>
+            <div class="text-xs text-[var(--text-muted)]">
+              仅监听 127.0.0.1 本机回环地址，HTTP 与 SOCKS5 共用同一端口以减少端口冲突（1024–65535）
+            </div>
           </div>
-          <div>
-            <label class="block text-xs text-[var(--text-muted)]">HTTP 端口</label>
-            <input
-              v-model.number="store.settings.httpPort"
-              type="number"
-              min="1024"
-              max="65535"
-              class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              @blur="onPortBlur"
-            />
-          </div>
-          <div>
-            <label class="block text-xs text-[var(--text-muted)]">SOCKS 端口</label>
-            <input
-              v-model.number="store.settings.socksPort"
-              type="number"
-              min="1024"
-              max="65535"
-              class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              @blur="onPortBlur"
-            />
-          </div>
+          <input
+            v-model.number="store.settings.mixedPort"
+            type="number"
+            min="1024"
+            max="65535"
+            class="tabular-nums w-28 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+            @blur="onPortBlur"
+          />
         </div>
       </div>
     </section>
@@ -450,7 +416,36 @@ function handleConfigCheck() {
 
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
           <div class="min-w-0 flex-1">
-            <div class="text-sm text-[var(--text-primary)]">数据目录</div>
+            <div class="text-sm text-[var(--text-primary)]">完整配置备份与恢复</div>
+            <div class="mt-0.5 text-xs text-[var(--text-muted)]">
+              统一备份与恢复订阅列表、节点选择记录与用户设置；远程订阅地址仅保存 DPAPI 密文，绝不明文导出
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :disabled="store.settingsBusy"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              @click="store.exportFullBackup"
+            >
+              <Download class="h-3.5 w-3.5" />
+              导出完整备份
+            </button>
+            <button
+              type="button"
+              :disabled="store.settingsBusy"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              @click="store.importFullBackup"
+            >
+              <Upload class="h-3.5 w-3.5" />
+              导入完整备份
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
+          <div class="min-w-0 flex-1">
+            <div class="text-sm text-[var(--text-primary)]">数据目录与设置维护</div>
             <div class="truncate font-mono text-xs text-[var(--text-muted)]">
               {{ store.settings.dataDir }}
             </div>
@@ -471,7 +466,7 @@ function handleConfigCheck() {
               @click="store.importSettingsBackup"
             >
               <Upload class="h-3.5 w-3.5" />
-              导入设置
+              仅导入设置
             </button>
             <button
               type="button"
@@ -480,7 +475,7 @@ function handleConfigCheck() {
               @click="store.exportSettingsBackup"
             >
               <Download class="h-3.5 w-3.5" />
-              导出设置
+              仅导出设置
             </button>
             <button
               type="button"

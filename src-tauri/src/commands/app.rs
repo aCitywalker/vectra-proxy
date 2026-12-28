@@ -18,7 +18,7 @@ pub fn get_app_meta() -> AppMeta {
     AppMeta {
         name: "Vectra",
         version: env!("CARGO_PKG_VERSION"),
-        phase: "Phase 4 · Windows 系统集成",
+        phase: "正式版",
         data_mode: "live",
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,

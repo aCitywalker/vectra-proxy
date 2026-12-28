@@ -457,11 +457,15 @@ async function handleQuickUpdateSub() {
 
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            :disabled="store.updatingAllProfiles || !store.profiles.some((p) => p.sourceType === 'remote')"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
             @click="handleQuickUpdateSub"
           >
-            <RefreshCw class="h-3.5 w-3.5" />
-            更新订阅
+            <RefreshCw
+              class="h-3.5 w-3.5"
+              :class="{ 'animate-spin': store.updatingAllProfiles }"
+            />
+            {{ store.updatingAllProfiles ? '更新中…' : '更新订阅' }}
           </button>
 
           <button

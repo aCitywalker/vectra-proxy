@@ -285,17 +285,29 @@ async fn test_wintun_download_verification_and_real_tun_lifecycle() {
             Arc::new(NoopEventSink),
         );
 
-        let snap = core.connect().await.expect("real TUN connect should succeed as Admin");
-        assert_eq!(snap.status, ConnectionStatus::Connected);
-        assert!(snap.tun_enabled, "TUN must be verified active");
-        assert!(verify_vectra_tun_adapter_exists(), "Windows adapter 'Vectra' must exist");
+        // Run TWO consecutive TUN connect -> verify -> disconnect cycles to prove Windows 10
+        // Wintun phantom devnode self-healing works reliably across repeated toggles!
+        for cycle in 1..=2 {
+            let snap = core
+                .connect()
+                .await
+                .unwrap_or_else(|e| panic!("real TUN connect cycle {cycle} should succeed as Admin: {e:?}"));
+            assert_eq!(snap.status, ConnectionStatus::Connected);
+            assert!(snap.tun_enabled, "TUN must be verified active on cycle {cycle}");
+            assert!(
+                verify_vectra_tun_adapter_exists(),
+                "Windows adapter 'Vectra' must exist and be Up on cycle {cycle}"
+            );
 
-        // Clean disconnect must tear down TUN adapter cleanly
-        core.disconnect().await.expect("clean TUN disconnect");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            !inspect_tun_environment(&paths).adapter_active,
-            "Windows adapter 'Vectra' must be cleaned up after disconnect"
-        );
+            // Clean disconnect must tear down TUN adapter cleanly
+            core.disconnect()
+                .await
+                .unwrap_or_else(|e| panic!("clean TUN disconnect cycle {cycle} failed: {e:?}"));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(
+                !inspect_tun_environment(&paths).adapter_active,
+                "Windows adapter 'Vectra' must be cleaned up after disconnect on cycle {cycle}"
+            );
+        }
     }
 }

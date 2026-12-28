@@ -25,8 +25,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[cfg(target_os = "windows")]
 use crate::platform::windows::tun::{
-    detect_conflicting_vpn_adapters, download_and_install_wintun, inspect_tun_environment,
-    is_elevated_admin, relaunch_as_admin, stage_wintun_for_runtime,
+    cleanup_stale_vectra_tun_phantom, detect_conflicting_vpn_adapters, download_and_install_wintun,
+    inspect_tun_environment, is_elevated_admin, relaunch_as_admin, stage_wintun_for_runtime,
     verify_vectra_tun_adapter_exists, TunEnvironmentInfo,
 };
 
@@ -641,6 +641,22 @@ impl ProxyCore {
             return Err(e);
         }
 
+        // 6.5 Clean any stale Vectra phantom Wintun PnP devnode before starting TUN
+        if requested_tun {
+            #[cfg(target_os = "windows")]
+            {
+                let cleaned = cleanup_stale_vectra_tun_phantom();
+                if cleaned > 0 {
+                    let _ = logs_repo::append_log(
+                        &self.db,
+                        "info",
+                        "app",
+                        &format!("已清理 {cleaned} 个上次遗留的 Vectra 虚拟网卡幽灵设备节点"),
+                    );
+                }
+            }
+        }
+
         // 7. Start Mihomo independent process
         let pid = match self.process_mgr.start(&built.runtime_yaml_path, None).await {
             Ok(p) => p,
@@ -677,13 +693,21 @@ impl ProxyCore {
             return Err(e);
         }
 
-        // 10. If TUN was requested, verify the real `Vectra` Windows Wintun adapter came online!
+        // 10. If TUN was requested, verify BOTH Mihomo API (`tun.enable == true`) AND the live
+        //     `Up` Windows `Vectra` Wintun adapter came online!
         let mut tun_verified = false;
         if requested_tun {
             #[cfg(target_os = "windows")]
             {
-                for _ in 0..15 {
-                    if verify_vectra_tun_adapter_exists() {
+                for _ in 0..25 {
+                    let api_tun_on = api
+                        .get_configs()
+                        .await
+                        .ok()
+                        .and_then(|c| c.tun)
+                        .map(|t| t.enable)
+                        .unwrap_or(false);
+                    if api_tun_on && verify_vectra_tun_adapter_exists() {
                         tun_verified = true;
                         break;
                     }
@@ -692,6 +716,10 @@ impl ProxyCore {
             }
             if !tun_verified {
                 let _ = self.process_mgr.stop().await;
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = cleanup_stale_vectra_tun_phantom();
+                }
                 let mut revert = inputs.settings.clone();
                 revert.tun_mode = false;
                 let _ = self.config_mgr.update_settings(revert);
@@ -823,11 +851,17 @@ impl ProxyCore {
             }
         };
 
-        // 2. Cancel background WebSocket traffic & health task cleanly
+        // 2. Cancel background WebSocket traffic & health task cleanly, and close TUN gracefully first
+        let mut was_tun_active = false;
         if let Some(sess) = self.session.lock().await.take() {
+            was_tun_active = sess.tun_active;
             let _ = sess.bg_cancel_tx.send(true);
             if let Some(handle) = sess.bg_task {
                 let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+            if sess.tun_active {
+                let _ = sess.api.patch_tun_enabled(false).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
 
@@ -844,6 +878,13 @@ impl ProxyCore {
 
         // 4. Stop Mihomo child process (also cleans up Wintun adapter & routes if TUN was active)
         self.process_mgr.stop().await?;
+        if was_tun_active {
+            #[cfg(target_os = "windows")]
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = cleanup_stale_vectra_tun_phantom();
+            }
+        }
 
         let hist = load_history_traffic(&self.db).unwrap_or_default();
         self.sink.emit_traffic(&TrafficEventPayload {

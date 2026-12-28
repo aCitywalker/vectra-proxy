@@ -7,10 +7,14 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
 use std::time::Duration;
 use uuid::Uuid;
+use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::RegKey;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -36,6 +40,9 @@ extern "system" {
 
 const SW_SHOWNORMAL: i32 = 1;
 const AF_UNSPEC: u32 = 0;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NET_CLASS_CONNECTIONS_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}";
 
 /// Official WireGuard Wintun 0.14.1 signed Windows driver DLL.
 pub const WINTUN_VERSION: &str = "0.14.1";
@@ -129,7 +136,7 @@ pub fn relaunch_as_admin() -> AppResult<()> {
 fn list_windows_adapters() -> Vec<WindowsAdapterEntry> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len: u32 = 32 * 1024;
-    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    let mut buf: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
 
     let mut ret = unsafe {
         GetAdaptersAddresses(
@@ -142,7 +149,7 @@ fn list_windows_adapters() -> Vec<WindowsAdapterEntry> {
     };
 
     if ret == ERROR_BUFFER_OVERFLOW {
-        buf.resize(buf_len as usize, 0);
+        buf.resize((buf_len as usize).div_ceil(8), 0);
         ret = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC,
@@ -230,11 +237,60 @@ pub fn detect_conflicting_vpn_adapters() -> Vec<String> {
         .collect()
 }
 
-/// Verifies that Windows actually created the `Vectra` Wintun virtual adapter.
+/// Verifies that Windows actually created an active (`Up`) `Vectra` Wintun virtual adapter.
 pub fn verify_vectra_tun_adapter_exists() -> bool {
     list_windows_adapters()
         .iter()
-        .any(|a| a.friendly_name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME))
+        .any(|a| a.is_up && a.friendly_name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME))
+}
+
+/// Safely removes stale phantom `SWD\WINTUN\{...}` PnP device nodes that belong STRICTLY to
+/// Vectra's own `Vectra` adapter when it is NOT actively up.
+///
+/// On Windows 10, Wintun 0.14.1 can leave a `CM_PROB_PHANTOM` devnode for a deterministic GUID
+/// after teardown, causing the next `WintunCreateAdapter("Vectra")` call to fail with
+/// `CM_PROB_FAILED_ADD`. Removing only Vectra's non-active phantom devnode via `pnputil` heals
+/// repeated TUN enable/disable cycles cleanly without touching any other network or VPN adapter.
+pub fn cleanup_stale_vectra_tun_phantom() -> usize {
+    if !is_elevated_admin() || verify_vectra_tun_adapter_exists() {
+        return 0;
+    }
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(class_key) = hklm.open_subkey(NET_CLASS_CONNECTIONS_KEY) else {
+        return 0;
+    };
+
+    let mut targets = Vec::new();
+    for sub_name in class_key.enum_keys().flatten() {
+        let Ok(guid_key) = class_key.open_subkey(&sub_name) else {
+            continue;
+        };
+        let Ok(conn_key) = guid_key.open_subkey("Connection") else {
+            continue;
+        };
+        let name: String = conn_key.get_value("Name").unwrap_or_default();
+        let pnp_id: String = conn_key.get_value("PnPInstanceId").unwrap_or_default();
+        if name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME)
+            && pnp_id.to_ascii_uppercase().starts_with("SWD\\WINTUN\\")
+        {
+            targets.push(pnp_id);
+        }
+    }
+
+    let mut removed = 0usize;
+    for instance_id in targets {
+        let ok = Command::new("pnputil.exe")
+            .args(["/remove-device", &instance_id])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn inspect_tun_environment(paths: &DataPaths) -> TunEnvironmentInfo {

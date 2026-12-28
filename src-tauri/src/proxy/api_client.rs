@@ -19,6 +19,14 @@ pub struct MihomoVersion {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MihomoTunConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub device: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MihomoRunningConfig {
     #[serde(rename = "mixed-port", default)]
     pub mixed_port: u16,
@@ -34,6 +42,8 @@ pub struct MihomoRunningConfig {
     pub mode: String,
     #[serde(rename = "log-level", default)]
     pub log_level: String,
+    #[serde(default)]
+    pub tun: Option<MihomoTunConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -204,6 +214,19 @@ impl MihomoApiClient {
             .send()
             .await
             .map_err(|e| self.map_api_err("API_PATCH_MODE_FAILED", "切换内核代理模式失败", e))?;
+        self.check_status(&resp)?;
+        Ok(())
+    }
+
+    pub async fn patch_tun_enabled(&self, enabled: bool) -> AppResult<()> {
+        let body = serde_json::json!({ "tun": { "enable": enabled } });
+        let resp = self
+            .http
+            .patch(format!("{}/configs", self.base_http))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.map_api_err("API_PATCH_TUN_FAILED", "更新内核 TUN 开关失败", e))?;
         self.check_status(&resp)?;
         Ok(())
     }

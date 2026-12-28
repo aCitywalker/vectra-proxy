@@ -1,40 +1,28 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useVectraStore } from '../useVectraStore'
+import { extractErrorMessage } from '@/services/vectraService'
 
-describe('useVectraStore (Phase 1 prototype)', () => {
+describe('useVectraStore (Phase 2 real backend integration)', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
   })
 
-  it('starts in explicit mock prototype mode with disconnected state', () => {
+  it('starts cleanly without injecting fake mock subscriptions', () => {
     const store = useVectraStore()
-    expect(store.isMockMode).toBe(true)
+    expect(store.appMeta.dataMode).toBe('phase2')
+    expect(store.coreReady).toBe(false)
+    expect(store.profiles).toEqual([])
     expect(store.status).toBe('Disconnected')
-    expect(store.coreRunning).toBe(false)
-    expect(store.systemProxyActive).toBe(false)
   })
 
-  it('masks subscription URLs and rejects duplicates when adding remote profiles', () => {
+  it('updates proxy mode preference and active node summary', async () => {
     const store = useVectraStore()
-    const initialCount = store.profiles.length
-
-    const added = store.addRemoteProfile('测试订阅', 'https://my.sub.test/get?token=supersecret')
-    expect(added).toBe(true)
-    expect(store.profiles.length).toBe(initialCount + 1)
-    expect(store.profiles[0].urlMasked).toBe('https://my.sub.test/get?***')
-
-    const duplicate = store.addRemoteProfile('重复订阅', 'https://my.sub.test/get?token=another')
-    expect(duplicate).toBe(false)
-    expect(store.profiles.length).toBe(initialCount + 1)
-  })
-
-  it('switches proxy mode and updates active node in direct mode', () => {
-    const store = useVectraStore()
-    store.setProxyMode('global')
+    await store.setProxyMode('global')
     expect(store.proxyMode).toBe('global')
+    expect(store.settings.proxyMode).toBe('global')
 
-    store.setProxyMode('direct')
+    await store.setProxyMode('direct')
     expect(store.activeNodeName).toBe('直连（不经过代理）')
   })
 
@@ -43,5 +31,12 @@ describe('useVectraStore (Phase 1 prototype)', () => {
     expect(store.capabilities.tunReady).toBe(false)
     store.toggleTunMode(true)
     expect(store.settings.tunMode).toBe(false)
+  })
+
+  it('extracts friendly Chinese error messages from Rust AppError payloads', () => {
+    expect(
+      extractErrorMessage({ code: 'SUBSCRIPTION_TIMEOUT', message: '下载订阅超时' }),
+    ).toBe('下载订阅超时')
+    expect(extractErrorMessage(null, '默认错误')).toBe('默认错误')
   })
 })

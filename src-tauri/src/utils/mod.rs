@@ -1,1 +1,2 @@
-//! Shared error types, log redaction, and path helpers (expanded in Phase 2).
+pub mod error;
+pub mod redact;

@@ -4,7 +4,7 @@
 
 Vectra 是一款面向 Windows 的现代化、轻量级桌面代理客户端，基于 **Tauri 2 + Vue 3 + TypeScript + Rust + SQLite** 构建，以独立进程方式集成 **Mihomo** 代理内核，追求极简界面、快速启动、低内存占用与稳健的 Windows 系统集成。
 
-> **当前状态**：已完成 **Phase 0（架构与设计）** 与 **Phase 1（可运行的 Windows 桌面 UI 原型）**，即将进入 Phase 2（SQLite 持久化与真实订阅管理）。
+> **当前状态**：已完成 **Phase 0（架构设计）**、**Phase 1（桌面 UI 原型）** 与 **Phase 2（SQLite 持久化、DPAPI 加密与真实订阅/配置业务）**，即将进入 Phase 3（Mihomo 独立代理内核集成）。
 
 ---
 

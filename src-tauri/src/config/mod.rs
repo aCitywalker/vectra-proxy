@@ -1,1 +1,3 @@
-//! Subscription downloader, Clash YAML parser & runtime config synthesizer (populated in Phase 2-3).
+pub mod downloader;
+pub mod manager;
+pub mod yaml_parser;

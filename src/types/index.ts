@@ -17,11 +17,17 @@ export type DelayTestStatus = 'untested' | 'testing' | 'ok' | 'timeout' | 'error
 
 export type ProfileUpdateStatus = 'idle' | 'updating' | 'success' | 'error'
 
+export interface AppErrorPayload {
+  code: string
+  message: string
+  detail?: string | null
+}
+
 export interface AppMeta {
   name: string
   version: string
   phase: string
-  dataMode: 'mock' | 'live'
+  dataMode: 'mock' | 'phase2' | 'live'
   os: string
   arch: string
   license: string
@@ -56,6 +62,39 @@ export interface ProfileItem {
   status: ProfileUpdateStatus
   lastError: string | null
   updatedAt: number
+  createdAt?: number
+}
+
+export interface BatchUpdateItemResult {
+  profileId: string
+  profileName: string
+  success: boolean
+  error: string | null
+}
+
+export interface BatchUpdateSummary {
+  total: number
+  succeeded: number
+  failed: number
+  results: BatchUpdateItemResult[]
+  profiles: ProfileItem[]
+}
+
+export interface ParsedProxyNode {
+  name: string
+  protocol: string
+}
+
+export interface ParsedProxyGroup {
+  name: string
+  groupType: string
+  proxies: string[]
+}
+
+export interface ProfileNodesPreview {
+  profileId: string
+  nodes: ParsedProxyNode[]
+  groups: ParsedProxyGroup[]
 }
 
 export interface ProxyNode {
@@ -67,7 +106,7 @@ export interface ProxyNode {
 
 export interface ProxyGroup {
   name: string
-  type: 'Selector' | 'URLTest' | 'Fallback'
+  type: string
   selected: string
   nodes: ProxyNode[]
 }
@@ -91,29 +130,30 @@ export interface ActiveConnection {
 }
 
 export interface LogEntry {
-  id: string
+  id: string | number
   timestamp: string
   level: LogLevel
   source: 'app' | 'core'
   message: string
 }
 
-export interface AppSettings {
-  // General
+export interface PersistedSettings {
   autostart: boolean
   minimizeToTray: boolean
   closeToTray: boolean
   autoConnectOnStart: boolean
   language: LanguagePreference
   theme: ThemePreference
-  // Network
   systemProxy: boolean
   tunMode: boolean
   mixedPort: number
   httpPort: number
   socksPort: number
-  // Core & Advanced
+  proxyMode: ProxyMode
   logLevel: LogLevel
+}
+
+export interface AppSettings extends PersistedSettings {
   dataDir: string
   coreVersion: string
 }

@@ -126,7 +126,11 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
     </div>
 
     <!-- Node Grid -->
-    <div v-if="filteredNodes.length === 0" class="py-12 text-center text-xs text-[var(--text-muted)]">
+    <div v-if="store.proxyGroups.length === 0" class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center text-xs text-[var(--text-muted)]">
+      当前暂无已解析的节点。请先前往「订阅管理」添加远程订阅或导入本地 Clash YAML 配置文件。
+    </div>
+
+    <div v-else-if="filteredNodes.length === 0" class="py-12 text-center text-xs text-[var(--text-muted)]">
       没有匹配的节点
     </div>
 

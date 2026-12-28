@@ -7,6 +7,7 @@ import {
   Upload,
   Download,
   RefreshCw,
+  Loader2,
 } from 'lucide-vue-next'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import { useVectraStore } from '@/stores/useVectraStore'
@@ -14,44 +15,64 @@ import type { LanguagePreference, LogLevel, ThemePreference } from '@/types'
 
 const store = useVectraStore()
 
-function onThemeChange(theme: ThemePreference) {
-  store.applyTheme(theme)
-  store.pushToast('主题外观已更新', 'success')
+async function onThemeChange(theme: ThemePreference) {
+  await store.applyTheme(theme)
+  store.pushToast('主题外观已保存', 'success')
 }
 
-function onLanguageChange(event: Event) {
+async function onLanguageChange(event: Event) {
   const val = (event.target as HTMLSelectElement).value as LanguagePreference
   store.settings.language = val
-  store.pushToast(val === 'zh-CN' ? '语言已设为简体中文' : 'Language set to English (Phase 2 完善多语言)', 'info')
+  await store.persistSettings(true)
+  store.pushToast(
+    val === 'zh-CN' ? '语言设置已保存：简体中文' : '语言偏好已保存：English（界面多语言后续完善）',
+    'info',
+  )
 }
 
-function onLogLevelChange(event: Event) {
+async function onLogLevelChange(event: Event) {
   store.settings.logLevel = (event.target as HTMLSelectElement).value as LogLevel
-  store.pushToast(`日志等级已调整为 ${store.settings.logLevel}`, 'info')
+  await store.persistSettings(true)
+  store.pushToast(`日志等级已保存为 ${store.settings.logLevel}`, 'info')
+}
+
+async function onToggleGeneralSetting(
+  key: 'autostart' | 'autoConnectOnStart' | 'minimizeToTray' | 'closeToTray',
+  value: boolean,
+) {
+  store.settings[key] = value
+  await store.persistSettings(true)
+}
+
+async function onPortBlur() {
+  await store.persistSettings(false)
 }
 
 function handleCoreRestart() {
-  store.appendLog('[原型模拟] 请求重启代理内核（真实内核重启将在 Phase 3 实现）')
-  store.pushToast('内核重启交互已触发（Phase 3 接入真实内核）', 'info')
+  store.pushToast('代理内核将在 Phase 3 接入 Mihomo 后支持重启', 'info')
 }
 
 function handleConfigCheck() {
-  store.appendLog('[原型模拟] 执行配置文件格式校验：通过')
-  store.pushToast('配置检查通过（原型演示）', 'success')
-}
-
-function handlePrototypeAction(label: string) {
-  store.pushToast(`${label}将在 Phase 2 接入本地存储后正式生效`, 'info')
+  store.pushToast('本地订阅配置已在导入/更新时自动完成 Clash YAML 格式校验；内核预检将于 Phase 3 接入', 'info')
 }
 </script>
 
 <template>
   <div class="space-y-6 pb-4">
-    <div>
-      <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">设置</h1>
-      <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-        常规偏好、Windows 网络参数、代理内核与高级维护选项
-      </p>
+    <div class="flex items-end justify-between">
+      <div>
+        <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">设置</h1>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          所有设置已接入本地 SQLite 持久化，重启软件自动恢复
+        </p>
+      </div>
+      <div
+        v-if="store.savingSettings || store.settingsBusy"
+        class="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)]"
+      >
+        <Loader2 class="h-3.5 w-3.5 animate-spin" />
+        <span>正在保存…</span>
+      </div>
     </div>
 
     <!-- 1. General Settings -->
@@ -106,9 +127,12 @@ function handlePrototypeAction(label: string) {
         <div class="flex items-center justify-between px-5 py-3.5">
           <div>
             <div class="text-sm text-[var(--text-primary)]">开机自动启动</div>
-            <div class="text-xs text-[var(--text-muted)]">登录 Windows 时在后台静默启动 Vectra</div>
+            <div class="text-xs text-[var(--text-muted)]">登录 Windows 时在后台静默启动 Vectra（Phase 4 接入系统自启）</div>
           </div>
-          <ToggleSwitch v-model="store.settings.autostart" />
+          <ToggleSwitch
+            :model-value="store.settings.autostart"
+            @update:model-value="(v) => onToggleGeneralSetting('autostart', v)"
+          />
         </div>
 
         <div class="flex items-center justify-between px-5 py-3.5">
@@ -116,7 +140,10 @@ function handlePrototypeAction(label: string) {
             <div class="text-sm text-[var(--text-primary)]">启动时自动连接</div>
             <div class="text-xs text-[var(--text-muted)]">打开软件后自动连接上次选中的节点</div>
           </div>
-          <ToggleSwitch v-model="store.settings.autoConnectOnStart" />
+          <ToggleSwitch
+            :model-value="store.settings.autoConnectOnStart"
+            @update:model-value="(v) => onToggleGeneralSetting('autoConnectOnStart', v)"
+          />
         </div>
 
         <div class="flex items-center justify-between px-5 py-3.5">
@@ -124,7 +151,10 @@ function handlePrototypeAction(label: string) {
             <div class="text-sm text-[var(--text-primary)]">最小化到系统托盘</div>
             <div class="text-xs text-[var(--text-muted)]">最小化窗口时隐藏任务栏图标，降低前台资源占用</div>
           </div>
-          <ToggleSwitch v-model="store.settings.minimizeToTray" />
+          <ToggleSwitch
+            :model-value="store.settings.minimizeToTray"
+            @update:model-value="(v) => onToggleGeneralSetting('minimizeToTray', v)"
+          />
         </div>
 
         <div class="flex items-center justify-between px-5 py-3.5">
@@ -132,7 +162,10 @@ function handlePrototypeAction(label: string) {
             <div class="text-sm text-[var(--text-primary)]">关闭窗口时最小化到托盘</div>
             <div class="text-xs text-[var(--text-muted)]">点击右上角关闭按钮时不中断代理连接</div>
           </div>
-          <ToggleSwitch v-model="store.settings.closeToTray" />
+          <ToggleSwitch
+            :model-value="store.settings.closeToTray"
+            @update:model-value="(v) => onToggleGeneralSetting('closeToTray', v)"
+          />
         </div>
       </div>
     </section>
@@ -148,7 +181,7 @@ function handlePrototypeAction(label: string) {
           <div>
             <div class="text-sm text-[var(--text-primary)]">Windows 系统代理</div>
             <div class="text-xs text-[var(--text-muted)]">
-              独立于内核运行状态管理；退出时自动恢复修改前的系统设置
+              独立于内核运行状态管理；真实系统代理接管将在 Phase 4 启用
             </div>
           </div>
           <ToggleSwitch
@@ -184,6 +217,7 @@ function handlePrototypeAction(label: string) {
               min="1024"
               max="65535"
               class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              @blur="onPortBlur"
             />
           </div>
           <div>
@@ -194,6 +228,7 @@ function handlePrototypeAction(label: string) {
               min="1024"
               max="65535"
               class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              @blur="onPortBlur"
             />
           </div>
           <div>
@@ -204,6 +239,7 @@ function handlePrototypeAction(label: string) {
               min="1024"
               max="65535"
               class="tabular-nums mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              @blur="onPortBlur"
             />
           </div>
         </div>
@@ -223,7 +259,7 @@ function handlePrototypeAction(label: string) {
             <div class="text-xs text-[var(--text-muted)]">{{ store.settings.coreVersion }}</div>
           </div>
           <span class="rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
-            {{ store.coreRunning ? '运行中（模拟）' : '未启动' }}
+            {{ store.coreRunning ? '运行中' : '未启动' }}
           </span>
         </div>
 
@@ -284,38 +320,43 @@ function handlePrototypeAction(label: string) {
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
-          <div>
+          <div class="min-w-0 flex-1">
             <div class="text-sm text-[var(--text-primary)]">数据目录</div>
-            <div class="font-mono text-xs text-[var(--text-muted)]">{{ store.settings.dataDir }}</div>
+            <div class="truncate font-mono text-xs text-[var(--text-muted)]">
+              {{ store.settings.dataDir }}
+            </div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
               class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              @click="handlePrototypeAction('打开数据目录')"
+              @click="store.openDataDirectory"
             >
               <FolderOpen class="h-3.5 w-3.5" />
               打开目录
             </button>
             <button
               type="button"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              @click="handlePrototypeAction('配置导入')"
+              :disabled="store.settingsBusy"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              @click="store.importSettingsBackup"
             >
               <Upload class="h-3.5 w-3.5" />
               导入设置
             </button>
             <button
               type="button"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              @click="handlePrototypeAction('配置导出')"
+              :disabled="store.settingsBusy"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              @click="store.exportSettingsBackup"
             >
               <Download class="h-3.5 w-3.5" />
               导出设置
             </button>
             <button
               type="button"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--status-error)] hover:border-[var(--status-error)]"
+              :disabled="store.settingsBusy"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--status-error)] hover:border-[var(--status-error)] disabled:opacity-50"
               @click="store.resetSettings"
             >
               <RotateCcw class="h-3.5 w-3.5" />

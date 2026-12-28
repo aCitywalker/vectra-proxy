@@ -1,3 +1,5 @@
+pub mod dpapi;
+
 use super::PlatformCapabilities;
 
 /// Windows-specific platform capabilities.

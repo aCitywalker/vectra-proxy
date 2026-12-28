@@ -166,6 +166,7 @@ export const MOCK_DEFAULT_SETTINGS: AppSettings = {
   mixedPort: 7897,
   httpPort: 7898,
   socksPort: 7899,
+  proxyMode: 'rule',
   logLevel: 'info',
   dataDir: '%APPDATA%\\Vectra',
   coreVersion: '未集成（将于 Phase 3 接入 Mihomo）',

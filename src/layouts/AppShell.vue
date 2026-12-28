@@ -35,8 +35,8 @@ const navItems = [
 const coreBadge = computed(() => {
   if (store.isMockMode) {
     return store.coreRunning
-      ? { label: '内核：演示运行中', dot: 'bg-[var(--status-connected)]' }
-      : { label: '内核：未集成（原型）', dot: 'bg-[var(--status-idle)]' }
+      ? { label: '内核运行中', dot: 'bg-[var(--status-connected)]' }
+      : { label: '内核：待 Phase 3 接入', dot: 'bg-[var(--status-idle)]' }
   }
   return store.coreRunning
     ? { label: '内核运行中', dot: 'bg-[var(--status-connected)]' }
@@ -146,12 +146,12 @@ const themeLabel = computed(() => {
         class="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-1.5 text-[12px] text-[var(--text-muted)]"
       >
         <div class="flex items-center gap-2">
-          <span
-            class="inline-flex items-center rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]"
-          >
-            {{ store.appMeta.phase }}
-          </span>
-          <span>当前为界面与交互原型（使用模拟数据），真实订阅与代理内核将在 Phase 2–3 接入。</span>
+        <span
+          class="inline-flex items-center rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]"
+        >
+          {{ store.appMeta.phase }}
+        </span>
+        <span>订阅管理、本地设置与节点选择已接入真实 SQLite 持久化；代理流量转发与测速将在 Phase 3 接入 Mihomo 内核。</span>
         </div>
         <span class="hidden text-[11px] sm:inline">MIT · Windows Desktop</span>
       </div>

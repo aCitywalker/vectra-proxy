@@ -6,6 +6,7 @@ import type {
   AppSettings,
   ConnectionStatus,
   LogEntry,
+  PersistedSettings,
   PlatformCapabilities,
   ProfileItem,
   ProxyGroup,
@@ -14,16 +15,36 @@ import type {
   ThemePreference,
   TrafficSnapshot,
 } from '@/types'
+import { MOCK_RULES } from '@/mocks/prototypeData'
 import {
-  MOCK_CONNECTIONS,
-  MOCK_DEFAULT_SETTINGS,
-  MOCK_INITIAL_LOGS,
-  MOCK_PROFILES,
-  MOCK_PROXY_GROUPS,
-  MOCK_RULES,
-} from '@/mocks/prototypeData'
-import { fetchAppMeta, fetchPlatformCapabilities } from '@/services/vectraService'
-import { maskSubscriptionUrl } from '@/utils/format'
+  apiAddRemoteProfile,
+  apiClearOperationLogs,
+  apiDeleteProfile,
+  apiEditProfile,
+  apiExportSettingsFile,
+  apiGetDataDir,
+  apiGetProfileNodesPreview,
+  apiGetProxySelections,
+  apiGetSettings,
+  apiImportLocalProfile,
+  apiImportSettingsFile,
+  apiListOperationLogs,
+  apiListProfiles,
+  apiOpenDataDir,
+  apiResetSettings,
+  apiSaveProxySelection,
+  apiSetActiveProfile,
+  apiUpdateAllProfiles,
+  apiUpdateProfile,
+  apiUpdateSettings,
+  extractErrorMessage,
+  fetchAppMeta,
+  fetchPlatformCapabilities,
+  isTauriRuntime,
+  pickExportSettingsPath,
+  pickImportSettingsFile,
+  pickLocalYamlFile,
+} from '@/services/vectraService'
 
 export interface ToastItem {
   id: number
@@ -31,7 +52,21 @@ export interface ToastItem {
   text: string
 }
 
-const THEME_STORAGE_KEY = 'vectra.theme.v1'
+const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
+  autostart: false,
+  minimizeToTray: true,
+  closeToTray: true,
+  autoConnectOnStart: false,
+  language: 'zh-CN',
+  theme: 'system',
+  systemProxy: false,
+  tunMode: false,
+  mixedPort: 7897,
+  httpPort: 7898,
+  socksPort: 7899,
+  proxyMode: 'rule',
+  logLevel: 'info',
+}
 
 function nowClock(): string {
   const d = new Date()
@@ -40,12 +75,30 @@ function nowClock(): string {
     .join(':')
 }
 
+function toPersistedSettings(s: AppSettings): PersistedSettings {
+  return {
+    autostart: s.autostart,
+    minimizeToTray: s.minimizeToTray,
+    closeToTray: s.closeToTray,
+    autoConnectOnStart: s.autoConnectOnStart,
+    language: s.language,
+    theme: s.theme,
+    systemProxy: s.systemProxy,
+    tunMode: s.tunMode,
+    mixedPort: s.mixedPort,
+    httpPort: s.httpPort,
+    socksPort: s.socksPort,
+    proxyMode: s.proxyMode,
+    logLevel: s.logLevel,
+  }
+}
+
 export const useVectraStore = defineStore('vectra', () => {
   const appMeta = ref<AppMeta>({
     name: 'Vectra',
     version: '0.1.0',
-    phase: 'Phase 1 · UI 原型',
-    dataMode: 'mock',
+    phase: 'Phase 2 · 订阅与配置持久化',
+    dataMode: 'phase2',
     os: 'windows',
     arch: 'x86_64',
     license: 'MIT',
@@ -60,19 +113,26 @@ export const useVectraStore = defineStore('vectra', () => {
     tunReady: false,
   })
 
-  // Phase 1 explicit prototype marker
-  const isMockMode = computed(() => appMeta.value.dataMode === 'mock')
+  // Phase 2: Profiles & Settings are REAL SQLite; Proxy Core starts in Phase 3
+  const isMockMode = computed(() => appMeta.value.dataMode !== 'live')
+  const coreReady = computed(() => appMeta.value.dataMode === 'live')
 
-  // Connection state (separated: core vs system proxy)
+  // Loading indicators for async Rust operations
+  const loadingProfiles = ref(false)
+  const submittingProfile = ref(false)
+  const updatingAllProfiles = ref(false)
+  const updatingProfileIds = ref<Record<string, boolean>>({})
+  const savingSettings = ref(false)
+  const settingsBusy = ref(false)
+
+  // Connection state (Proxy Core integration lands in Phase 3)
   const status = ref<ConnectionStatus>('Disconnected')
   const coreRunning = ref(false)
   const systemProxyActive = ref(false)
   const proxyMode = ref<ProxyMode>('rule')
-  const connectedSince = ref<number | null>(null)
   const durationSeconds = ref(0)
   const lastError = ref<string | null>(null)
 
-  // Traffic telemetry (Phase 1 deterministic preview curve when Connected in prototype)
   const traffic = ref<TrafficSnapshot>({
     upSpeed: 0,
     downSpeed: 0,
@@ -82,21 +142,23 @@ export const useVectraStore = defineStore('vectra', () => {
     historyUp: Array(24).fill(0),
   })
 
-  // Domain state initialized from clearly isolated Phase 1 prototype mocks
-  const profiles = ref<ProfileItem[]>(structuredClone(MOCK_PROFILES))
-  const proxyGroups = ref<ProxyGroup[]>(structuredClone(MOCK_PROXY_GROUPS))
-  const activeGroupName = ref<string>(MOCK_PROXY_GROUPS[0].name)
+  // Real persisted state loaded from Rust SQLite backend
+  const profiles = ref<ProfileItem[]>([])
+  const proxyGroups = ref<ProxyGroup[]>([])
+  const activeGroupName = ref<string>('')
   const rules = ref<RuleEntry[]>(structuredClone(MOCK_RULES))
   const connections = ref<ActiveConnection[]>([])
-  const logs = ref<LogEntry[]>(structuredClone(MOCK_INITIAL_LOGS))
-  const settings = ref<AppSettings>(structuredClone(MOCK_DEFAULT_SETTINGS))
+  const logs = ref<LogEntry[]>([])
+  const settings = ref<AppSettings>({
+    ...DEFAULT_PERSISTED_SETTINGS,
+    dataDir: '%APPDATA%\\app.vectra.proxy',
+    coreVersion: '待接入（Phase 3 集成 Mihomo）',
+  })
 
   // UI chrome state
   const logDrawerOpen = ref(false)
   const toasts = ref<ToastItem[]>([])
   let toastSeq = 1
-  let timerHandle: ReturnType<typeof setInterval> | null = null
-  let mockTickIndex = 0
   let mediaQuery: MediaQueryList | null = null
 
   const activeProfile = computed(
@@ -107,7 +169,9 @@ export const useVectraStore = defineStore('vectra', () => {
 
   const activeNodeName = computed(() => {
     if (proxyMode.value === 'direct') return '直连（不经过代理）'
-    return primaryGroup.value?.selected ?? '未选择节点'
+    if (primaryGroup.value?.selected) return primaryGroup.value.selected
+    if (activeProfile.value) return `${activeProfile.value.name}（待 Phase 3 启动内核）`
+    return '尚未添加订阅配置'
   })
 
   function pushToast(text: string, tone: ToastItem['tone'] = 'info') {
@@ -115,307 +179,401 @@ export const useVectraStore = defineStore('vectra', () => {
     toasts.value.push({ id, tone, text })
     globalThis.setTimeout(() => {
       toasts.value = toasts.value.filter((t) => t.id !== id)
-    }, 3200)
+    }, 3600)
   }
 
-  function appendLog(message: string, level: LogEntry['level'] = 'info', source: 'app' | 'core' = 'app') {
+  function appendLocalLog(
+    message: string,
+    level: LogEntry['level'] = 'info',
+    source: 'app' | 'core' = 'app',
+  ) {
     logs.value.push({
-      id: `log-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
       timestamp: nowClock(),
       level,
       source,
       message,
     })
-    if (logs.value.length > 300) {
-      logs.value.splice(0, logs.value.length - 300)
-    }
   }
 
-  function applyTheme(preference: ThemePreference) {
-    settings.value.theme = preference
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, preference)
-    } catch {
-      // ignore storage failure
-    }
+  function applyThemeDom(preference: ThemePreference) {
+    if (typeof document === 'undefined') return
     const prefersDark =
-      window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
     const resolved = preference === 'system' ? (prefersDark ? 'dark' : 'light') : preference
     document.documentElement.dataset.theme = resolved
   }
 
-  async function initialize() {
-    // Restore saved theme preference
+  async function refreshLogsFromBackend() {
+    if (!isTauriRuntime()) return
     try {
-      const savedTheme = localStorage.getItem(THEME_STORAGE_KEY) as ThemePreference | null
-      if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
-        settings.value.theme = savedTheme
-      }
+      logs.value = await apiListOperationLogs()
     } catch {
-      // ignore
+      // ignore non-fatal log read failure
     }
-    applyTheme(settings.value.theme)
+  }
 
-    if (window.matchMedia) {
-      mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
-      mediaQuery.addEventListener('change', () => {
-        if (settings.value.theme === 'system') applyTheme('system')
-      })
+  async function clearLogs() {
+    if (isTauriRuntime()) {
+      try {
+        await apiClearOperationLogs()
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '清空日志失败'), 'error')
+        return
+      }
     }
+    logs.value = []
+  }
 
-    const [meta, caps] = await Promise.all([
-      fetchAppMeta(),
-      fetchPlatformCapabilities(),
-    ])
+  async function loadActiveProfileNodes() {
+    if (!isTauriRuntime()) return
+    const active = activeProfile.value
+    if (!active) {
+      proxyGroups.value = []
+      activeGroupName.value = ''
+      return
+    }
+    try {
+      const [preview, savedSelections] = await Promise.all([
+        apiGetProfileNodesPreview(active.id),
+        apiGetProxySelections(active.id),
+      ])
+
+      const nodeMap = new Map(preview.nodes.map((n) => [n.name, n]))
+      if (preview.groups.length > 0) {
+        proxyGroups.value = preview.groups.map((g) => {
+          const groupNodes = g.proxies
+            .map((pName) => {
+              const found = nodeMap.get(pName)
+              return {
+                name: pName,
+                protocol: found ? found.protocol : 'Group / Built-in',
+                delayStatus: 'untested' as const,
+                delayMs: null,
+              }
+            })
+          const saved = savedSelections[g.name]
+          const selected =
+            saved && groupNodes.some((n) => n.name === saved)
+              ? saved
+              : groupNodes[0]?.name ?? ''
+          return {
+            name: g.name,
+            type: g.groupType,
+            selected,
+            nodes: groupNodes,
+          }
+        })
+      } else if (preview.nodes.length > 0) {
+        const saved = savedSelections['全部节点']
+        proxyGroups.value = [
+          {
+            name: '全部节点',
+            type: 'Selector',
+            selected: saved || preview.nodes[0].name,
+            nodes: preview.nodes.map((n) => ({
+              name: n.name,
+              protocol: n.protocol,
+              delayStatus: 'untested' as const,
+              delayMs: null,
+            })),
+          },
+        ]
+      } else {
+        proxyGroups.value = []
+      }
+      activeGroupName.value = proxyGroups.value[0]?.name ?? ''
+    } catch {
+      proxyGroups.value = []
+      activeGroupName.value = ''
+    }
+  }
+
+  async function initialize() {
+    const [meta, caps] = await Promise.all([fetchAppMeta(), fetchPlatformCapabilities()])
     appMeta.value = meta
     capabilities.value = caps
-  }
 
-  function startPrototypeTicker() {
-    stopPrototypeTicker()
-    // Deterministic gentle sample curve solely for Phase 1 UI layout preview
-    const downSamples = [420_000, 680_000, 1_240_000, 960_000, 1_580_000, 820_000, 540_000, 1_120_000]
-    const upSamples = [64_000, 92_000, 140_000, 118_000, 185_000, 76_000, 58_000, 125_000]
-
-    timerHandle = globalThis.setInterval(() => {
-      if (connectedSince.value) {
-        durationSeconds.value = Math.floor((Date.now() - connectedSince.value) / 1000)
+    if (isTauriRuntime()) {
+      loadingProfiles.value = true
+      try {
+        const [loadedSettings, loadedProfiles, dataDir] = await Promise.all([
+          apiGetSettings(),
+          apiListProfiles(),
+          apiGetDataDir(),
+        ])
+        settings.value = {
+          ...loadedSettings,
+          dataDir,
+          coreVersion: '待接入（Phase 3 集成 Mihomo）',
+        }
+        proxyMode.value = loadedSettings.proxyMode
+        profiles.value = loadedProfiles
+        applyThemeDom(loadedSettings.theme)
+        await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '读取本地 SQLite 数据失败'), 'error')
+      } finally {
+        loadingProfiles.value = false
       }
-      const d = downSamples[mockTickIndex % downSamples.length]
-      const u = upSamples[mockTickIndex % upSamples.length]
-      mockTickIndex++
-
-      traffic.value.downSpeed = d
-      traffic.value.upSpeed = u
-      traffic.value.totalDown += d
-      traffic.value.totalUp += u
-      traffic.value.historyDown = [...traffic.value.historyDown.slice(1), d]
-      traffic.value.historyUp = [...traffic.value.historyUp.slice(1), u]
-    }, 1000)
-  }
-
-  function stopPrototypeTicker() {
-    if (timerHandle !== null) {
-      globalThis.clearInterval(timerHandle)
-      timerHandle = null
-    }
-    traffic.value.downSpeed = 0
-    traffic.value.upSpeed = 0
-  }
-
-  async function toggleConnection() {
-    if (status.value === 'Connecting' || status.value === 'Disconnecting') return
-
-    if (status.value === 'Connected') {
-      status.value = 'Disconnecting'
-      appendLog('[原型模拟] 正在断开连接并还原系统代理状态…')
-      await new Promise((r) => setTimeout(r, 420))
-      stopPrototypeTicker()
-      coreRunning.value = false
-      systemProxyActive.value = false
-      settings.value.systemProxy = false
-      connectedSince.value = null
-      durationSeconds.value = 0
-      connections.value = []
-      status.value = 'Disconnected'
-      appendLog('[原型模拟] 已安全断开连接')
-      pushToast('已断开连接（原型演示）', 'info')
-      return
+    } else {
+      applyThemeDom(settings.value.theme)
     }
 
-    if (!activeProfile.value) {
-      status.value = 'Error'
-      lastError.value = '请先在「订阅管理」中添加并选择一个有效配置'
-      pushToast(lastError.value, 'error')
-      return
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+      mediaQuery.addEventListener('change', () => {
+        if (settings.value.theme === 'system') applyThemeDom('system')
+      })
     }
-
-    lastError.value = null
-    status.value = 'Connecting'
-    appendLog(`[原型模拟] 正在加载配置「${activeProfile.value.name}」并启动代理…`)
-    await new Promise((r) => setTimeout(r, 520))
-
-    coreRunning.value = true
-    systemProxyActive.value = true
-    settings.value.systemProxy = true
-    connectedSince.value = Date.now()
-    durationSeconds.value = 0
-    status.value = 'Connected'
-    connections.value = structuredClone(MOCK_CONNECTIONS)
-    startPrototypeTicker()
-    appendLog(`[原型模拟] 已连接至节点「${activeNodeName.value}」（端口 ${settings.value.mixedPort}）`, 'info', 'core')
-    pushToast(`已连接：${activeNodeName.value}（原型演示）`, 'success')
   }
 
-  function setProxyMode(mode: ProxyMode) {
+  async function persistSettings(silent = false): Promise<boolean> {
+    if (!isTauriRuntime()) return true
+    savingSettings.value = true
+    try {
+      const saved = await apiUpdateSettings(toPersistedSettings(settings.value))
+      settings.value = {
+        ...settings.value,
+        ...saved,
+      }
+      proxyMode.value = saved.proxyMode
+      if (!silent) {
+        pushToast('设置已保存至本地数据库', 'success')
+      }
+      await refreshLogsFromBackend()
+      return true
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '保存设置失败'), 'error')
+      return false
+    } finally {
+      savingSettings.value = false
+    }
+  }
+
+  async function applyTheme(preference: ThemePreference) {
+    settings.value.theme = preference
+    applyThemeDom(preference)
+    await persistSettings(true)
+  }
+
+  async function setProxyMode(mode: ProxyMode) {
     if (proxyMode.value === mode) return
     proxyMode.value = mode
+    settings.value.proxyMode = mode
     const labelMap: Record<ProxyMode, string> = {
       rule: '规则模式',
       global: '全局模式',
       direct: '直连模式',
     }
-    appendLog(`[原型模拟] 代理模式已切换为：${labelMap[mode]}`, 'info', 'core')
-    pushToast(`已切换至${labelMap[mode]}`, 'info')
+    const ok = await persistSettings(true)
+    if (ok) {
+      pushToast(`已保存代理模式偏好：${labelMap[mode]}`, 'info')
+    }
   }
 
-  function selectProxy(groupName: string, nodeName: string) {
+  async function toggleConnection() {
+    if (!coreReady.value) {
+      pushToast('Phase 2 暂不启动真实代理转发，代理内核连接将在 Phase 3 接入 Mihomo', 'info')
+      appendLocalLog('当前为 Phase 2（配置持久化阶段），实际代理连接将在 Phase 3 集成 Mihomo 内核后启用')
+      return
+    }
+  }
+
+  async function selectProxy(groupName: string, nodeName: string) {
     const group = proxyGroups.value.find((g) => g.name === groupName)
     if (!group || group.selected === nodeName) return
     group.selected = nodeName
-    appendLog(`[原型模拟] 策略组「${groupName}」已切换节点：${nodeName}`, 'info', 'core')
-    pushToast(`已切换节点：${nodeName}`, 'success')
-  }
 
-  async function testSingleNodeDelay(groupName: string, nodeName: string) {
-    const group = proxyGroups.value.find((g) => g.name === groupName)
-    const node = group?.nodes.find((n) => n.name === nodeName)
-    if (!node || node.delayStatus === 'testing') return
-
-    const previousStatus = node.delayStatus
-    const previousMs = node.delayMs
-    node.delayStatus = 'testing'
-    appendLog(`[原型模拟] 触发节点「${nodeName}」测速交互（真实测速将在 Phase 3 接入内核）`)
-
-    await new Promise((r) => setTimeout(r, 480))
-    // Keep deterministic prototype result (no random numbers pretending to be real latency)
-    if (previousStatus === 'timeout') {
-      node.delayStatus = 'timeout'
-      node.delayMs = null
-    } else if (previousStatus === 'error') {
-      node.delayStatus = 'error'
-      node.delayMs = null
+    if (isTauriRuntime() && activeProfile.value) {
+      try {
+        await apiSaveProxySelection(activeProfile.value.id, groupName, nodeName)
+        pushToast(`已记住节点选择：${nodeName}`, 'success')
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '保存节点选择失败'), 'error')
+      }
     } else {
-      node.delayStatus = 'ok'
-      node.delayMs = previousMs ?? 68
+      pushToast(`已选择节点：${nodeName}`, 'success')
     }
   }
 
-  async function testGroupDelays(groupName: string) {
-    const group = proxyGroups.value.find((g) => g.name === groupName)
-    if (!group) return
-    pushToast(`正在演示「${groupName}」批量测速状态…`, 'info')
-    await Promise.all(group.nodes.map((n) => testSingleNodeDelay(groupName, n.name)))
-    pushToast('批量测速交互演示完成（真实延迟将在 Phase 3 接入）', 'success')
+  async function testSingleNodeDelay(_groupName: string, _nodeName: string) {
+    pushToast('真实节点延迟测试将在 Phase 3 接入 Mihomo 内核 API 后启用（绝不使用随机假延迟）', 'info')
   }
 
-  function addRemoteProfile(name: string, rawUrl: string) {
-    const cleanName = name.trim() || '未命名订阅'
-    const masked = maskSubscriptionUrl(rawUrl)
-    const exists = profiles.value.some((p) => p.urlMasked === masked)
-    if (exists) {
-      pushToast('已存在相同地址的订阅，请勿重复添加', 'warning')
-      return false
+  async function testGroupDelays(_groupName: string) {
+    pushToast('真实批量延迟测试将在 Phase 3 接入 Mihomo 内核 API 后启用', 'info')
+  }
+
+  // --- Real Subscription & Local Config Commands ---
+
+  async function addRemoteProfile(name: string, rawUrl: string): Promise<{ ok: boolean; error?: string }> {
+    if (!isTauriRuntime()) {
+      return { ok: false, error: '请在 Vectra 桌面应用中执行真实订阅下载' }
     }
-    const item: ProfileItem = {
-      id: `mock-prof-${Date.now()}`,
-      name: cleanName,
-      sourceType: 'remote',
-      urlMasked: masked,
-      fileName: `${cleanName.slice(0, 12)}.yaml`,
-      nodeCount: 8,
-      isActive: profiles.value.length === 0,
-      status: 'success',
-      lastError: null,
-      updatedAt: Date.now(),
+    submittingProfile.value = true
+    try {
+      const added = await apiAddRemoteProfile(name, rawUrl)
+      profiles.value = await apiListProfiles()
+      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      pushToast(`已添加订阅「${added.name}」（共 ${added.nodeCount} 个节点）`, 'success')
+      return { ok: true }
+    } catch (err) {
+      const message = extractErrorMessage(err, '添加订阅失败')
+      pushToast(message, 'error')
+      await refreshLogsFromBackend()
+      return { ok: false, error: message }
+    } finally {
+      submittingProfile.value = false
     }
-    profiles.value.unshift(item)
-    appendLog(`[原型模拟] 已添加订阅「${cleanName}」（${masked}）`)
-    pushToast(`已添加订阅：${cleanName}`, 'success')
-    return true
   }
 
-  function importLocalProfile(name: string, fileName: string) {
-    const cleanName = name.trim() || fileName.replace(/\.(ya?ml)$/i, '')
-    const item: ProfileItem = {
-      id: `mock-local-${Date.now()}`,
-      name: cleanName,
-      sourceType: 'local',
-      urlMasked: null,
-      fileName,
-      nodeCount: 5,
-      isActive: profiles.value.length === 0,
-      status: 'success',
-      lastError: null,
-      updatedAt: Date.now(),
+  async function importLocalProfileWithDialog(): Promise<void> {
+    if (!isTauriRuntime()) {
+      pushToast('请在 Vectra 桌面应用中导入本地 YAML 文件', 'warning')
+      return
     }
-    profiles.value.unshift(item)
-    appendLog(`[原型模拟] 已导入本地配置「${cleanName}」（${fileName}）`)
-    pushToast(`已导入配置：${cleanName}`, 'success')
-  }
-
-  function editProfile(id: string, name: string, newUrl?: string) {
-    const target = profiles.value.find((p) => p.id === id)
-    if (!target) return
-    target.name = name.trim() || target.name
-    if (target.sourceType === 'remote' && newUrl && newUrl.trim()) {
-      target.urlMasked = maskSubscriptionUrl(newUrl)
+    try {
+      const filePath = await pickLocalYamlFile()
+      if (!filePath) return
+      submittingProfile.value = true
+      const imported = await apiImportLocalProfile('', filePath)
+      profiles.value = await apiListProfiles()
+      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      pushToast(`已导入本地配置「${imported.name}」（共 ${imported.nodeCount} 个节点）`, 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '导入本地配置文件失败'), 'error')
+      await refreshLogsFromBackend()
+    } finally {
+      submittingProfile.value = false
     }
-    appendLog(`[原型模拟] 已更新订阅信息「${target.name}」`)
-    pushToast('订阅信息已保存', 'success')
   }
 
-  async function updateProfile(id: string) {
-    const target = profiles.value.find((p) => p.id === id)
-    if (!target || target.sourceType === 'local' || target.status === 'updating') return
-    target.status = 'updating'
-    target.lastError = null
-    appendLog(`[原型模拟] 正在更新订阅「${target.name}」…`)
-    await new Promise((r) => setTimeout(r, 600))
-    target.status = 'success'
-    target.updatedAt = Date.now()
-    appendLog(`[原型模拟] 订阅「${target.name}」更新完成（共 ${target.nodeCount} 个节点）`)
-    pushToast(`已更新订阅：${target.name}`, 'success')
+  async function editProfile(
+    id: string,
+    name: string,
+    newUrl?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!isTauriRuntime()) return { ok: false, error: '非桌面运行环境' }
+    submittingProfile.value = true
+    try {
+      const updated = await apiEditProfile(id, name, newUrl)
+      profiles.value = await apiListProfiles()
+      await refreshLogsFromBackend()
+      pushToast(`已保存配置「${updated.name}」`, 'success')
+      return { ok: true }
+    } catch (err) {
+      const message = extractErrorMessage(err, '编辑订阅失败')
+      pushToast(message, 'error')
+      return { ok: false, error: message }
+    } finally {
+      submittingProfile.value = false
+    }
   }
 
-  async function updateAllProfiles() {
-    const remoteList = profiles.value.filter((p) => p.sourceType === 'remote')
-    if (remoteList.length === 0) {
+  async function updateProfile(id: string): Promise<void> {
+    if (!isTauriRuntime() || updatingProfileIds.value[id]) return
+    updatingProfileIds.value = { ...updatingProfileIds.value, [id]: true }
+    try {
+      const refreshed = await apiUpdateProfile(id)
+      profiles.value = await apiListProfiles()
+      if (refreshed.isActive) {
+        await loadActiveProfileNodes()
+      }
+      await refreshLogsFromBackend()
+      pushToast(`订阅「${refreshed.name}」更新成功（共 ${refreshed.nodeCount} 个节点）`, 'success')
+    } catch (err) {
+      // Refresh list to reflect status='error' & preserved old node_count
+      try {
+        profiles.value = await apiListProfiles()
+      } catch {
+        // ignore
+      }
+      await refreshLogsFromBackend()
+      pushToast(`${extractErrorMessage(err, '更新订阅失败')}（原有配置已保留）`, 'error')
+    } finally {
+      const copy = { ...updatingProfileIds.value }
+      delete copy[id]
+      updatingProfileIds.value = copy
+    }
+  }
+
+  async function updateAllProfiles(): Promise<void> {
+    if (!isTauriRuntime() || updatingAllProfiles.value) return
+    const remoteCount = profiles.value.filter((p) => p.sourceType === 'remote').length
+    if (remoteCount === 0) {
       pushToast('当前没有可更新的远程订阅', 'info')
       return
     }
-    await Promise.all(remoteList.map((p) => updateProfile(p.id)))
-  }
-
-  function setActiveProfile(id: string) {
-    profiles.value.forEach((p) => {
-      p.isActive = p.id === id
-    })
-    const active = profiles.value.find((p) => p.id === id)
-    if (active) {
-      appendLog(`[原型模拟] 已切换当前配置为「${active.name}」`)
-      pushToast(`已切换配置：${active.name}`, 'success')
+    updatingAllProfiles.value = true
+    try {
+      const summary = await apiUpdateAllProfiles()
+      profiles.value = summary.profiles
+      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      if (summary.failed === 0) {
+        pushToast(`全部 ${summary.succeeded} 个远程订阅更新成功`, 'success')
+      } else {
+        pushToast(
+          `更新完成：成功 ${summary.succeeded} 个，失败 ${summary.failed} 个（失败项已保留旧配置）`,
+          'warning',
+        )
+      }
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '批量更新订阅失败'), 'error')
+    } finally {
+      updatingAllProfiles.value = false
     }
   }
 
-  function deleteProfile(id: string) {
-    const idx = profiles.value.findIndex((p) => p.id === id)
-    if (idx === -1) return
-    const [removed] = profiles.value.splice(idx, 1)
-    if (removed.isActive && profiles.value.length > 0) {
-      profiles.value[0].isActive = true
+  async function setActiveProfile(id: string): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      profiles.value = await apiSetActiveProfile(id)
+      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      const active = profiles.value.find((p) => p.id === id)
+      if (active) {
+        pushToast(`已切换当前配置：${active.name}`, 'success')
+      }
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '切换配置失败'), 'error')
     }
-    appendLog(`[原型模拟] 已删除配置「${removed.name}」`)
-    pushToast(`已删除：${removed.name}`, 'info')
   }
+
+  async function deleteProfile(id: string): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      profiles.value = await apiDeleteProfile(id)
+      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      pushToast('已删除配置及对应本地文件', 'info')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '删除配置失败'), 'error')
+    }
+  }
+
+  // --- Settings Actions ---
 
   function closeConnection(id: string) {
     connections.value = connections.value.filter((c) => c.id !== id)
-    pushToast('已关闭指定连接（原型演示）', 'info')
   }
 
   function closeAllConnections() {
-    if (connections.value.length === 0) return
     connections.value = []
-    appendLog('[原型模拟] 已关闭全部活跃连接', 'info', 'core')
-    pushToast('已断开全部活跃连接', 'info')
   }
 
-  function toggleSystemProxy(enabled: boolean) {
+  async function toggleSystemProxy(enabled: boolean) {
     settings.value.systemProxy = enabled
-    systemProxyActive.value = enabled
-    appendLog(`[原型模拟] 系统代理状态切换为：${enabled ? '开启' : '关闭'}`)
-    pushToast(enabled ? '系统代理已开启（原型演示）' : '系统代理已关闭（原型演示）', 'info')
+    systemProxyActive.value = false // Real Windows system proxy switching lands in Phase 4
+    const ok = await persistSettings(true)
+    if (ok) {
+      pushToast(
+        enabled
+          ? '已保存「开启系统代理」偏好（真实系统代理控制将在 Phase 4 启用）'
+          : '已保存「关闭系统代理」偏好',
+        'info',
+      )
+    }
   }
 
   function toggleTunMode(enabled: boolean) {
@@ -427,26 +585,100 @@ export const useVectraStore = defineStore('vectra', () => {
     settings.value.tunMode = enabled
   }
 
-  function resetSettings() {
-    const currentTheme = settings.value.theme
-    settings.value = structuredClone(MOCK_DEFAULT_SETTINGS)
-    applyTheme(settings.value.theme)
-    if (currentTheme !== settings.value.theme) {
-      applyTheme(settings.value.theme)
+  async function openDataDirectory() {
+    if (!isTauriRuntime()) {
+      pushToast('请在桌面应用中打开数据目录', 'info')
+      return
     }
-    appendLog('[原型模拟] 已恢复全部默认设置')
-    pushToast('已恢复默认设置', 'success')
+    try {
+      await apiOpenDataDir()
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '打开数据目录失败'), 'error')
+    }
+  }
+
+  async function exportSettingsBackup() {
+    if (!isTauriRuntime() || settingsBusy.value) return
+    try {
+      const dest = await pickExportSettingsPath()
+      if (!dest) return
+      settingsBusy.value = true
+      await apiExportSettingsFile(dest)
+      await refreshLogsFromBackend()
+      pushToast('用户设置备份已成功导出（不含敏感订阅凭据）', 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '导出配置失败'), 'error')
+    } finally {
+      settingsBusy.value = false
+    }
+  }
+
+  async function importSettingsBackup() {
+    if (!isTauriRuntime() || settingsBusy.value) return
+    try {
+      const src = await pickImportSettingsFile()
+      if (!src) return
+      settingsBusy.value = true
+      const imported = await apiImportSettingsFile(src)
+      settings.value = {
+        ...settings.value,
+        ...imported,
+      }
+      proxyMode.value = imported.proxyMode
+      applyThemeDom(imported.theme)
+      await refreshLogsFromBackend()
+      pushToast('已成功从备份文件导入并应用设置', 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '导入配置失败'), 'error')
+    } finally {
+      settingsBusy.value = false
+    }
+  }
+
+  async function resetSettings() {
+    if (isTauriRuntime()) {
+      settingsBusy.value = true
+      try {
+        const defaults = await apiResetSettings()
+        settings.value = {
+          ...settings.value,
+          ...defaults,
+        }
+        proxyMode.value = defaults.proxyMode
+        applyThemeDom(defaults.theme)
+        await refreshLogsFromBackend()
+        pushToast('已恢复并保存全部默认设置', 'success')
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '恢复默认设置失败'), 'error')
+      } finally {
+        settingsBusy.value = false
+      }
+    } else {
+      settings.value = {
+        ...settings.value,
+        ...DEFAULT_PERSISTED_SETTINGS,
+      }
+      proxyMode.value = DEFAULT_PERSISTED_SETTINGS.proxyMode
+      applyThemeDom(DEFAULT_PERSISTED_SETTINGS.theme)
+      pushToast('已恢复默认设置', 'success')
+    }
   }
 
   return {
     appMeta,
     capabilities,
     isMockMode,
+    coreReady,
+    loadingProfiles,
+    submittingProfile,
+    updatingAllProfiles,
+    updatingProfileIds,
+    savingSettings,
+    settingsBusy,
     status,
     coreRunning,
     systemProxyActive,
     proxyMode,
-    connectedSince,
     durationSeconds,
     lastError,
     traffic,
@@ -463,15 +695,18 @@ export const useVectraStore = defineStore('vectra', () => {
     toasts,
     initialize,
     applyTheme,
+    persistSettings,
     pushToast,
-    appendLog,
+    appendLocalLog,
+    refreshLogsFromBackend,
+    clearLogs,
     toggleConnection,
     setProxyMode,
     selectProxy,
     testSingleNodeDelay,
     testGroupDelays,
     addRemoteProfile,
-    importLocalProfile,
+    importLocalProfileWithDialog,
     editProfile,
     updateProfile,
     updateAllProfiles,
@@ -481,6 +716,9 @@ export const useVectraStore = defineStore('vectra', () => {
     closeAllConnections,
     toggleSystemProxy,
     toggleTunMode,
+    openDataDirectory,
+    exportSettingsBackup,
+    importSettingsBackup,
     resetSettings,
   }
 })

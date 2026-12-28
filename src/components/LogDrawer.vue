@@ -30,17 +30,16 @@ function levelBadgeClass(level: string) {
           <div class="flex items-center gap-2">
             <h3 class="text-sm font-semibold text-[var(--text-primary)]">运行日志</h3>
             <span
-              v-if="store.isMockMode"
               class="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]"
             >
-              模拟日志
+              已脱敏 · SQLite
             </span>
           </div>
           <div class="flex items-center gap-1">
             <button
               type="button"
               class="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-              @click="store.logs = []"
+              @click="store.clearLogs"
             >
               <Trash2 class="h-3.5 w-3.5" />
               清空

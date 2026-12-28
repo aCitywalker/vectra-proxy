@@ -189,8 +189,8 @@ async function handleQuickUpdateSub() {
     <section class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
       <div class="flex items-center justify-between">
         <h2 class="text-xs font-medium tracking-wide text-[var(--text-muted)]">实时流量监控</h2>
-        <span v-if="store.isMockMode" class="text-[11px] text-[var(--text-muted)]">
-          演示采样（Phase 3 接入真实内核统计）
+        <span v-if="!store.coreReady" class="text-[11px] text-[var(--text-muted)]">
+          待接入（Phase 3 集成 Mihomo 内核后展示真实流量）
         </span>
       </div>
 

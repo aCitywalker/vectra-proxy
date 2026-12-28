@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #fafafb;
+  --bg-sidebar: #f3f4f6;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #f8f9fb;
+  --bg-subtle: #eff1f5;
+  --bg-active: #e8effc;
+
+  --border-subtle: #e5e7eb;
+  --border-strong: #d1d5db;
+
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+
+  --accent: #3b6fd8;
+  --accent-hover: #2f5ec2;
+  --accent-soft: rgba(59, 111, 216, 0.11);
+  --accent-text: #2a56b0;
+
+  --status-connected: #16a34a;
+  --status-connected-bg: rgba(22, 163, 74, 0.1);
+  --status-connecting: #d97706;
+  --status-connecting-bg: rgba(217, 119, 6, 0.12);
+  --status-error: #dc2626;
+  --status-error-bg: rgba(220, 38, 38, 0.1);
+  --status-idle: #6b7280;
+  --status-idle-bg: rgba(107, 114, 128, 0.12);
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg-canvas: #141518;
+  --bg-sidebar: #101114;
+  --bg-surface: #1b1d22;
+  --bg-surface-hover: #22252c;
+  --bg-subtle: #252830;
+  --bg-active: rgba(59, 111, 216, 0.2);
+
+  --border-subtle: #282b33;
+  --border-strong: #373b46;
+
+  --text-primary: #f3f4f6;
+  --text-secondary: #c5cbd5;
+  --text-muted: #8b93a2;
+
+  --accent: #5285eb;
+  --accent-hover: #6796f2;
+  --accent-soft: rgba(82, 133, 235, 0.16);
+  --accent-text: #8bb2ff;
+
+  --status-connected: #34d399;
+  --status-connected-bg: rgba(52, 211, 153, 0.14);
+  --status-connecting: #fbbf24;
+  --status-connecting-bg: rgba(251, 191, 36, 0.14);
+  --status-error: #f87171;
+  --status-error-bg: rgba(248, 113, 113, 0.14);
+  --status-idle: #9ca3af;
+  --status-idle-bg: rgba(156, 163, 175, 0.15);
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    "Inter",
+    "Segoe UI Variable",
+    "Microsoft YaHei UI",
+    -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle native-like scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

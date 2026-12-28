@@ -127,7 +127,8 @@ impl MihomoProcessManager {
         }
 
         let mut cmd = Command::new(&core_exe);
-        cmd.arg("-d")
+        cmd.current_dir(&self.paths.runtime_dir)
+            .arg("-d")
             .arg(&self.paths.runtime_dir)
             .arg("-f")
             .arg(runtime_yaml)

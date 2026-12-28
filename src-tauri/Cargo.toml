@@ -38,6 +38,8 @@ sha2 = "0.10"
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinInet",
     "Win32_Security",
     "Win32_Security_Cryptography",

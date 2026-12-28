@@ -4,16 +4,19 @@ use crate::proxy::installer::{compute_bytes_sha256, compute_file_sha256};
 use crate::utils::error::{AppError, AppResult};
 use reqwest::{Client, Proxy};
 use serde::Serialize;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::ptr;
 use std::time::Duration;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
@@ -31,8 +34,8 @@ extern "system" {
     ) -> isize;
 }
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SW_SHOWNORMAL: i32 = 1;
+const AF_UNSPEC: u32 = 0;
 
 /// Official WireGuard Wintun 0.14.1 signed Windows driver DLL.
 pub const WINTUN_VERSION: &str = "0.14.1";
@@ -52,6 +55,13 @@ pub struct TunEnvironmentInfo {
     pub device_name: &'static str,
     pub adapter_active: bool,
     pub conflicting_adapters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct WindowsAdapterEntry {
+    friendly_name: String,
+    description: String,
+    is_up: bool,
 }
 
 pub fn wintun_core_path(paths: &DataPaths) -> PathBuf {
@@ -104,7 +114,6 @@ pub fn relaunch_as_admin() -> AppResult<()> {
             SW_SHOWNORMAL,
         )
     };
-    // ShellExecuteW returns > 32 on success
     if ret <= 32 {
         return Err(AppError::new(
             "UAC_ELEVATION_CANCELLED",
@@ -114,17 +123,85 @@ pub fn relaunch_as_admin() -> AppResult<()> {
     Ok(())
 }
 
-/// Scans active Windows network interfaces for known competing VPN/TUN adapters
+/// Enumerates Windows network adapters directly via Win32 `GetAdaptersAddresses` (`iphlpapi.dll`).
+/// Fast (<1ms), locale-independent, zero shell subprocesses, and accurately detects Layer-3
+/// Wintun virtual adapters (which legacy `netsh interface show interface` omits).
+fn list_windows_adapters() -> Vec<WindowsAdapterEntry> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    let mut ret = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC,
+            flags,
+            ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        )
+    };
+
+    if ret == ERROR_BUFFER_OVERFLOW {
+        buf.resize(buf_len as usize, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+    }
+
+    if ret != NO_ERROR {
+        return Vec::new();
+    }
+
+    let mut adapters = Vec::new();
+    let mut curr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !curr.is_null() {
+        let entry = unsafe { &*curr };
+        let friendly_name = wide_ptr_to_string(entry.FriendlyName);
+        let description = wide_ptr_to_string(entry.Description);
+        let is_up = entry.OperStatus == IfOperStatusUp;
+        if !friendly_name.is_empty() {
+            adapters.push(WindowsAdapterEntry {
+                friendly_name,
+                description,
+                is_up,
+            });
+        }
+        curr = entry.Next;
+    }
+
+    adapters
+}
+
+fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 && len < 1024 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        OsString::from_wide(slice).to_string_lossy().into_owned()
+    }
+}
+
+/// Scans active Windows network adapters for known competing VPN/TUN interfaces
 /// (excluding Vectra's own `Vectra` adapter).
 pub fn detect_conflicting_vpn_adapters() -> Vec<String> {
-    let names = list_connected_interface_names();
     let conflict_keywords = [
         "wireguard",
         "openvpn",
         "wintun",
         "clash",
         "mihomo",
-        "meta",
+        "meta tunnel",
         "sing-tun",
         "singbox",
         "tailscale",
@@ -134,84 +211,30 @@ pub fn detect_conflicting_vpn_adapters() -> Vec<String> {
         "v2ray",
     ];
 
-    names
+    list_windows_adapters()
         .into_iter()
-        .filter(|name| {
-            let lower = name.to_ascii_lowercase();
-            if lower == VECTRA_TUN_DEVICE_NAME.to_ascii_lowercase() {
+        .filter(|a| {
+            if !a.is_up {
                 return false;
             }
-            conflict_keywords.iter().any(|kw| lower.contains(kw))
+            if a.friendly_name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME) {
+                return false;
+            }
+            let name_lower = a.friendly_name.to_ascii_lowercase();
+            let desc_lower = a.description.to_ascii_lowercase();
+            conflict_keywords
+                .iter()
+                .any(|kw| name_lower.contains(kw) || desc_lower.contains(kw))
         })
+        .map(|a| a.friendly_name)
         .collect()
 }
 
-/// Verifies that Windows actually has an active/connected `Vectra` TUN interface.
+/// Verifies that Windows actually created the `Vectra` Wintun virtual adapter.
 pub fn verify_vectra_tun_adapter_exists() -> bool {
-    list_connected_interface_names()
+    list_windows_adapters()
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME))
-}
-
-fn list_connected_interface_names() -> Vec<String> {
-    let mut cmd = Command::new("netsh");
-    cmd.args(["interface", "show", "interface"])
-        .creation_flags(CREATE_NO_WINDOW);
-
-    let Ok(output) = cmd.output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-
-    // Parse lines from `netsh interface show interface` (works across Chinese & English Windows locales)
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut result = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('-')
-            || trimmed.starts_with("Admin")
-            || trimmed.starts_with("管理状态")
-        {
-            continue;
-        }
-        // Only treat connected/active interfaces as active adapters
-        let is_connected = trimmed.contains("Connected") || trimmed.contains("已连接");
-        if !is_connected {
-            continue;
-        }
-        // Columns are separated by 2+ spaces: AdminState  State  Type  InterfaceName
-        let cols: Vec<&str> = split_by_multi_space(trimmed);
-        if cols.len() >= 4 {
-            result.push(cols[3..].join(" "));
-        }
-    }
-    result
-}
-
-fn split_by_multi_space(line: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i] == b' ' {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        while i < bytes.len() {
-            if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
-                break;
-            }
-            i += 1;
-        }
-        parts.push(line[start..i].trim());
-    }
-    parts
+        .any(|a| a.friendly_name.eq_ignore_ascii_case(VECTRA_TUN_DEVICE_NAME))
 }
 
 pub fn inspect_tun_environment(paths: &DataPaths) -> TunEnvironmentInfo {

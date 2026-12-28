@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+*.local
+
+# Rust & Tauri build artifacts
+src-tauri/target/
+target/
+src-tauri/gen/
+
+# Local databases, runtime configs & secrets (NEVER commit sensitive user data)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+runtime.yaml
+.env
+.env.*
+!.env.example
+
+# Downloaded large third-party binaries (fetched via verified scripts / CI)
+resources/core/*.exe
+resources/core/*.dll
+resources/core/*.dat
+resources/core/*.mmdb
+resources/core/*.metadb
+
+# Logs & temporary files
+logs/
+*.log
+tmp/
+.DS_Store
+Thumbs.db
+
+# Editors & IDEs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

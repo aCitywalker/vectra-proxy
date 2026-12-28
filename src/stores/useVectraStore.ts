@@ -15,9 +15,11 @@ import type {
   ProxyGroup,
   ProxyMode,
   RuleEntry,
+  SystemProxyStatus,
   ThemePreference,
   TrafficEventPayload,
   TrafficSnapshot,
+  TunEnvironmentInfo,
 } from '@/types'
 import {
   apiAddRemoteProfile,
@@ -31,6 +33,7 @@ import {
   apiDisconnectProxy,
   apiEditProfile,
   apiExportSettingsFile,
+  apiGetAutostartEnabled,
   apiGetConnectionState,
   apiGetCoreInstallInfo,
   apiGetCoreLogs,
@@ -41,20 +44,28 @@ import {
   apiGetProfileNodesPreview,
   apiGetProxySelections,
   apiGetSettings,
+  apiGetSystemProxyStatus,
   apiGetTrafficSnapshot,
+  apiGetTunEnvironment,
   apiImportLocalProfile,
   apiImportSettingsFile,
   apiInstallLocalCore,
   apiInstallOfficialCore,
+  apiInstallWintunDriver,
   apiListOperationLogs,
   apiListProfiles,
   apiOpenDataDir,
+  apiRelaunchAsAdmin,
   apiResetSettings,
   apiRestartProxy,
+  apiRestoreSystemProxyManual,
   apiSaveProxySelection,
   apiSelectLiveProxy,
   apiSetActiveProfile,
+  apiSetAutostartEnabled,
   apiSetLiveProxyMode,
+  apiSetSystemProxyEnabled,
+  apiSetTunModeEnabled,
   apiTestLiveGroupDelays,
   apiTestLiveNodeDelay,
   apiUpdateAllProfiles,
@@ -117,7 +128,7 @@ export const useVectraStore = defineStore('vectra', () => {
   const appMeta = ref<AppMeta>({
     name: 'Vectra',
     version: '0.1.0',
-    phase: 'Phase 3 · 代理内核就绪',
+    phase: 'Phase 4 · Windows 系统集成',
     dataMode: 'live',
     os: 'windows',
     arch: 'x86_64',
@@ -130,11 +141,17 @@ export const useVectraStore = defineStore('vectra', () => {
     supportsTray: true,
     supportsAutostart: true,
     supportsTun: true,
-    tunReady: false,
+    tunReady: true,
   })
 
   const coreInstallInfo = ref<CoreInstallInfo | null>(null)
+  const systemProxyStatus = ref<SystemProxyStatus | null>(null)
+  const tunEnv = ref<TunEnvironmentInfo | null>(null)
+
   const installingCore = ref(false)
+  const installingWintun = ref(false)
+  const togglingSysProxy = ref(false)
+  const togglingTun = ref(false)
   const testingGroup = ref(false)
 
   // Loading indicators for async Rust operations
@@ -145,20 +162,24 @@ export const useVectraStore = defineStore('vectra', () => {
   const savingSettings = ref(false)
   const settingsBusy = ref(false)
 
-  // Real connection state driven exclusively by Rust ProxyCore
+  // 4 Independent Real Runtime States driven exclusively by Rust backend
   const status = ref<ConnectionStatus>('Disconnected')
   const coreRunning = ref(false)
+  const localProxyReady = ref(false)
+  const systemProxyActive = ref(false)
+  const systemProxyExternal = ref(false)
+  const tunActive = ref(false)
+
   const corePid = ref<number | null>(null)
   const activeMixedPort = ref<number | null>(null)
   const runningProfileId = ref<string | null>(null)
-  const systemProxyActive = ref(false) // Windows system proxy integration lands in Phase 4
   const proxyMode = ref<ProxyMode>('rule')
   const connectedSince = ref<number | null>(null)
   const durationSeconds = ref(0)
   const lastError = ref<string | null>(null)
+  const recoveryNotice = ref<string | null>(null)
   const liveActiveNode = ref<string | null>(null)
 
-  // Real traffic state (distinguishing current session vs historical cumulative)
   const traffic = ref<TrafficSnapshot>({
     upSpeed: 0,
     downSpeed: 0,
@@ -171,7 +192,6 @@ export const useVectraStore = defineStore('vectra', () => {
     historyUpCurve: Array(24).fill(0),
   })
 
-  // Real persisted & live backend state
   const profiles = ref<ProfileItem[]>([])
   const proxyGroups = ref<ProxyGroup[]>([])
   const activeGroupName = ref<string>('')
@@ -186,7 +206,6 @@ export const useVectraStore = defineStore('vectra', () => {
     coreVersion: '检测中…',
   })
 
-  // UI chrome state
   const logDrawerOpen = ref(false)
   const toasts = ref<ToastItem[]>([])
   let toastSeq = 1
@@ -213,7 +232,7 @@ export const useVectraStore = defineStore('vectra', () => {
     toasts.value.push({ id, tone, text })
     globalThis.setTimeout(() => {
       toasts.value = toasts.value.filter((t) => t.id !== id)
-    }, 3600)
+    }, 3800)
   }
 
   function applyThemeDom(preference: ThemePreference) {
@@ -250,6 +269,10 @@ export const useVectraStore = defineStore('vectra', () => {
     const wasConnected = status.value === 'Connected'
     status.value = snap.status
     coreRunning.value = snap.coreRunning
+    localProxyReady.value = snap.localProxyReady
+    systemProxyActive.value = snap.systemProxyEnabled
+    systemProxyExternal.value = snap.systemProxyExternal
+    tunActive.value = snap.tunEnabled
     corePid.value = snap.corePid
     activeMixedPort.value = snap.mixedPort
     runningProfileId.value = snap.activeProfileId
@@ -257,18 +280,23 @@ export const useVectraStore = defineStore('vectra', () => {
     proxyMode.value = snap.mode
     connectedSince.value = snap.connectedSince
     lastError.value = snap.error
+    if (snap.recoveryNotice) {
+      recoveryNotice.value = snap.recoveryNotice
+    }
     if (snap.coreVersion) {
-      settings.value.coreVersion = snap.coreVersion
+      settings.value.coreVersion = `Mihomo ${snap.coreVersion}`
     }
     syncDurationTimer()
 
     if (snap.status === 'Connected' && !wasConnected) {
       void refreshLiveProxiesAndRules()
+      void refreshSystemIntegrations()
     } else if (snap.status !== 'Connected' && wasConnected) {
       connections.value = []
       connectionsTotalDown.value = 0
       connectionsTotalUp.value = 0
       void loadOfflineProfileNodes()
+      void refreshSystemIntegrations()
     }
   }
 
@@ -288,10 +316,9 @@ export const useVectraStore = defineStore('vectra', () => {
     if (!isTauriRuntime()) return
     try {
       const [opLogs, coreLogs] = await Promise.all([apiListOperationLogs(), apiGetCoreLogs()])
-      // Merge persisted app logs with live redacted core logs
       logs.value = [...opLogs, ...coreLogs].slice(-300)
     } catch {
-      // ignore non-fatal log refresh errors
+      // ignore
     }
   }
 
@@ -320,6 +347,24 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
+  async function refreshSystemIntegrations() {
+    if (!isTauriRuntime()) return
+    try {
+      const [sp, tun, auto] = await Promise.all([
+        apiGetSystemProxyStatus(),
+        apiGetTunEnvironment(),
+        apiGetAutostartEnabled().catch(() => settings.value.autostart),
+      ])
+      systemProxyStatus.value = sp
+      systemProxyActive.value = sp.enabledByVectra
+      systemProxyExternal.value = sp.externallyModified
+      tunEnv.value = tun
+      settings.value.autostart = auto
+    } catch {
+      // ignore non-fatal query error
+    }
+  }
+
   async function refreshLiveProxiesAndRules() {
     if (!isTauriRuntime() || status.value !== 'Connected') return
     try {
@@ -328,7 +373,6 @@ export const useVectraStore = defineStore('vectra', () => {
         apiGetLiveRules(),
       ])
 
-      // Preserve any real live delay results already measured during this session
       const existingDelays = new Map<
         string,
         { status: ProxyGroup['nodes'][number]['delayStatus']; ms: number | null; msg?: string | null }
@@ -471,7 +515,7 @@ export const useVectraStore = defineStore('vectra', () => {
         settings.value = {
           ...loadedSettings,
           dataDir,
-          coreVersion: connState.coreVersion ? `Mihomo ${connState.coreVersion}` : '检测中…',
+          coreVersion: connState.coreVersion ? `Mihomo ${connState.coreVersion}` : '校验中…',
         }
         proxyMode.value = loadedSettings.proxyMode
         profiles.value = loadedProfiles
@@ -479,15 +523,17 @@ export const useVectraStore = defineStore('vectra', () => {
         applyTrafficPayload(trafficSnap)
         applyStateSnapshot(connState)
 
-        await refreshCoreInstallInfo()
-        if (connState.status === 'Connected') {
-          await refreshLiveProxiesAndRules()
-        } else {
-          await loadOfflineProfileNodes()
-        }
-        await refreshLogsFromBackend()
+        // Run non-blocking background lookups after initial paint
+        void Promise.all([
+          refreshCoreInstallInfo(),
+          refreshSystemIntegrations(),
+          connState.status === 'Connected'
+            ? refreshLiveProxiesAndRules()
+            : loadOfflineProfileNodes(),
+          refreshLogsFromBackend(),
+        ])
       } catch (err) {
-        pushToast(extractErrorMessage(err, '初始化本地数据与内核状态失败'), 'error')
+        pushToast(extractErrorMessage(err, '初始化本地数据与系统状态失败'), 'error')
       } finally {
         loadingProfiles.value = false
       }
@@ -560,8 +606,8 @@ export const useVectraStore = defineStore('vectra', () => {
       try {
         const snap = await apiDisconnectProxy()
         applyStateSnapshot(snap)
-        await refreshLogsFromBackend()
-        pushToast('代理内核已安全停止', 'info')
+        await Promise.all([refreshSystemIntegrations(), refreshLogsFromBackend()])
+        pushToast('已安全断开连接并恢复修改前的系统代理设置', 'info')
       } catch (err) {
         pushToast(extractErrorMessage(err, '停止代理内核失败'), 'error')
       }
@@ -571,14 +617,20 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const snap = await apiConnectProxy()
       applyStateSnapshot(snap)
-      await Promise.all([refreshLiveProxiesAndRules(), refreshLogsFromBackend()])
-      pushToast(
-        `代理内核已就绪（本地端口 127.0.0.1:${snap.mixedPort ?? settings.value.mixedPort}）`,
-        'success',
-      )
+      await Promise.all([
+        refreshLiveProxiesAndRules(),
+        refreshSystemIntegrations(),
+        refreshLogsFromBackend(),
+      ])
+      const detail = snap.tunEnabled
+        ? 'TUN 虚拟网卡已接管'
+        : snap.systemProxyEnabled
+          ? `Windows 系统代理已接管 (127.0.0.1:${snap.mixedPort})`
+          : `本地端口已就绪 (127.0.0.1:${snap.mixedPort})`
+      pushToast(`已连接：${detail}`, 'success')
     } catch (err) {
       pushToast(extractErrorMessage(err, '启动代理内核失败'), 'error')
-      await refreshLogsFromBackend()
+      await Promise.all([refreshSystemIntegrations(), refreshLogsFromBackend()])
     }
   }
 
@@ -587,10 +639,133 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const snap = await apiRestartProxy()
       applyStateSnapshot(snap)
-      await Promise.all([refreshLiveProxiesAndRules(), refreshLogsFromBackend()])
+      await Promise.all([
+        refreshLiveProxiesAndRules(),
+        refreshSystemIntegrations(),
+        refreshLogsFromBackend(),
+      ])
       pushToast('代理内核已重启并恢复就绪', 'success')
     } catch (err) {
       pushToast(extractErrorMessage(err, '重启内核失败'), 'error')
+    }
+  }
+
+  // --- Phase 4: Real Windows System Proxy, Autostart & TUN ---
+
+  async function toggleSystemProxy(enabled: boolean) {
+    if (!isTauriRuntime()) {
+      settings.value.systemProxy = enabled
+      return
+    }
+    if (togglingSysProxy.value) return
+    togglingSysProxy.value = true
+    try {
+      const sp = await apiSetSystemProxyEnabled(enabled)
+      settings.value.systemProxy = enabled
+      systemProxyStatus.value = sp
+      systemProxyActive.value = sp.enabledByVectra
+      systemProxyExternal.value = sp.externallyModified
+      await refreshLogsFromBackend()
+      if (enabled) {
+        pushToast(`Windows 系统代理已开启 (${sp.osProxyServer ?? ''})`, 'success')
+      } else {
+        pushToast('已关闭 Vectra 系统代理并恢复修改前的系统设置', 'info')
+      }
+    } catch (err) {
+      settings.value.systemProxy = systemProxyActive.value
+      pushToast(extractErrorMessage(err, '切换 Windows 系统代理失败'), 'error')
+    } finally {
+      togglingSysProxy.value = false
+    }
+  }
+
+  async function restoreSystemProxyManual() {
+    if (!isTauriRuntime()) return
+    try {
+      const res = await apiRestoreSystemProxyManual()
+      systemProxyStatus.value = res.status
+      systemProxyActive.value = res.status.enabledByVectra
+      systemProxyExternal.value = res.status.externallyModified
+      settings.value.systemProxy = res.status.enabledByVectra
+      await refreshLogsFromBackend()
+      if (res.outcome === 'restoredOriginal') {
+        pushToast('已成功恢复修改前的 Windows 系统代理设置', 'success')
+      } else if (res.outcome === 'preservedExternalChange') {
+        pushToast('系统代理已被外部程序修改，已保留当前外部设置', 'info')
+      } else {
+        pushToast('当前没有待恢复的 Vectra 系统代理备份', 'info')
+      }
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '手动恢复系统代理失败'), 'error')
+    }
+  }
+
+  async function setAutostart(enabled: boolean) {
+    if (!isTauriRuntime()) {
+      settings.value.autostart = enabled
+      return
+    }
+    try {
+      const actual = await apiSetAutostartEnabled(enabled)
+      settings.value.autostart = actual
+      pushToast(actual ? '已开启 Windows 开机静默启动' : '已关闭 Windows 开机启动', 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '设置开机启动失败'), 'error')
+    }
+  }
+
+  async function installWintunDriver() {
+    if (!isTauriRuntime() || installingWintun.value) return
+    installingWintun.value = true
+    try {
+      const info = await apiInstallWintunDriver()
+      tunEnv.value = info
+      await refreshLogsFromBackend()
+      pushToast(`已通过 SHA-256 校验安装官方 Wintun ${info.wintunVersion}`, 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '安装 Wintun 驱动失败'), 'error')
+    } finally {
+      installingWintun.value = false
+    }
+  }
+
+  async function toggleTunMode(enabled: boolean) {
+    if (!isTauriRuntime()) {
+      settings.value.tunMode = false
+      return
+    }
+    if (togglingTun.value) return
+    togglingTun.value = true
+    try {
+      const snap = await apiSetTunModeEnabled(enabled)
+      applyStateSnapshot(snap)
+      settings.value.tunMode = enabled
+      await Promise.all([refreshSystemIntegrations(), refreshLogsFromBackend()])
+      if (enabled) {
+        pushToast(
+          snap.tunEnabled
+            ? 'TUN 虚拟网卡模式已验证并开启 (Vectra)'
+            : '已保存 TUN 偏好，点击「连接代理」后自动创建虚拟网卡',
+          'success',
+        )
+      } else {
+        pushToast('TUN 虚拟网卡模式已关闭', 'info')
+      }
+    } catch (err) {
+      settings.value.tunMode = tunActive.value
+      pushToast(extractErrorMessage(err, '切换 TUN 模式失败'), 'error')
+      await Promise.all([refreshSystemIntegrations(), refreshLogsFromBackend()])
+    } finally {
+      togglingTun.value = false
+    }
+  }
+
+  async function relaunchAsAdmin() {
+    if (!isTauriRuntime()) return
+    try {
+      await apiRelaunchAsAdmin()
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '管理员提权未完成'), 'warning')
     }
   }
 
@@ -717,8 +892,6 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
-  // --- Live Connections (Fetched on demand when viewing Connections page) ---
-
   async function refreshLiveConnections() {
     if (!isTauriRuntime() || status.value !== 'Connected') {
       connections.value = []
@@ -732,7 +905,7 @@ export const useVectraStore = defineStore('vectra', () => {
       connectionsTotalDown.value = snap.downloadTotal
       connectionsTotalUp.value = snap.uploadTotal
     } catch {
-      // keep existing UI stable on transient poll error
+      // ignore transient poll error
     }
   }
 
@@ -869,7 +1042,6 @@ export const useVectraStore = defineStore('vectra', () => {
       const refreshed = await apiUpdateProfile(id)
       profiles.value = await apiListProfiles()
       if (refreshed.isActive && status.value === 'Connected') {
-        // Safely resynthesize runtime.yaml & restart core with updated active subscription
         await restartCore()
       } else if (refreshed.isActive) {
         await loadOfflineProfileNodes()
@@ -958,29 +1130,6 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
-  async function toggleSystemProxy(enabled: boolean) {
-    settings.value.systemProxy = enabled
-    systemProxyActive.value = false
-    const ok = await persistSettings(true)
-    if (ok) {
-      pushToast(
-        enabled
-          ? '已保存「系统代理」偏好（Windows 系统代理自动接管将在 Phase 4 实现）'
-          : '已保存「关闭系统代理」偏好',
-        'info',
-      )
-    }
-  }
-
-  function toggleTunMode(enabled: boolean) {
-    if (enabled && !capabilities.value.tunReady) {
-      settings.value.tunMode = false
-      pushToast('TUN 模式将在 Phase 4 完成 Wintun 与管理员权限验证后开放', 'warning')
-      return
-    }
-    settings.value.tunMode = enabled
-  }
-
   async function openDataDirectory() {
     if (!isTauriRuntime()) return
     try {
@@ -1060,7 +1209,12 @@ export const useVectraStore = defineStore('vectra', () => {
     appMeta,
     capabilities,
     coreInstallInfo,
+    systemProxyStatus,
+    tunEnv,
     installingCore,
+    installingWintun,
+    togglingSysProxy,
+    togglingTun,
     testingGroup,
     loadingProfiles,
     submittingProfile,
@@ -1070,14 +1224,18 @@ export const useVectraStore = defineStore('vectra', () => {
     settingsBusy,
     status,
     coreRunning,
+    localProxyReady,
+    systemProxyActive,
+    systemProxyExternal,
+    tunActive,
     corePid,
     activeMixedPort,
     runningProfileId,
-    systemProxyActive,
     proxyMode,
     connectedSince,
     durationSeconds,
     lastError,
+    recoveryNotice,
     traffic,
     profiles,
     activeProfile,
@@ -1099,6 +1257,7 @@ export const useVectraStore = defineStore('vectra', () => {
     refreshLogsFromBackend,
     clearLogs,
     refreshCoreInstallInfo,
+    refreshSystemIntegrations,
     installOfficialCore,
     installLocalCoreWithDialog,
     checkActiveConfig,
@@ -1119,7 +1278,11 @@ export const useVectraStore = defineStore('vectra', () => {
     setActiveProfile,
     deleteProfile,
     toggleSystemProxy,
+    restoreSystemProxyManual,
+    setAutostart,
+    installWintunDriver,
     toggleTunMode,
+    relaunchAsAdmin,
     openDataDirectory,
     exportSettingsBackup,
     importSettingsBackup,

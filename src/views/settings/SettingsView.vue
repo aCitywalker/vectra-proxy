@@ -127,11 +127,11 @@ function handleConfigCheck() {
         <div class="flex items-center justify-between px-5 py-3.5">
           <div>
             <div class="text-sm text-[var(--text-primary)]">开机自动启动</div>
-            <div class="text-xs text-[var(--text-muted)]">登录 Windows 时在后台静默启动 Vectra（Phase 4 接入系统自启）</div>
+            <div class="text-xs text-[var(--text-muted)]">登录 Windows 时静默启动至系统托盘（已接入系统注册表）</div>
           </div>
           <ToggleSwitch
             :model-value="store.settings.autostart"
-            @update:model-value="(v) => onToggleGeneralSetting('autostart', v)"
+            @update:model-value="store.setAutostart"
           />
         </div>
 
@@ -177,35 +177,119 @@ function handleConfigCheck() {
       </div>
 
       <div class="divide-y divide-[var(--border-subtle)]">
-        <div class="flex items-center justify-between px-5 py-3.5">
-          <div>
-            <div class="text-sm text-[var(--text-primary)]">Windows 系统代理</div>
-            <div class="text-xs text-[var(--text-muted)]">
-              独立于内核运行状态管理；真实系统代理接管将在 Phase 4 启用
-            </div>
-          </div>
-          <ToggleSwitch
-            :model-value="store.settings.systemProxy"
-            @update:model-value="store.toggleSystemProxy"
-          />
-        </div>
-
-        <div class="flex items-center justify-between px-5 py-3.5">
-          <div>
+        <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+          <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2 text-sm text-[var(--text-primary)]">
-              <span>TUN 虚拟网卡模式</span>
-              <span class="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-                进阶 · Phase 4 开放
+              <span>Windows 系统代理</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[11px]"
+                :class="
+                  store.systemProxyActive
+                    ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                    : store.systemProxyExternal
+                      ? 'bg-[var(--status-connecting-bg)] text-[var(--status-connecting)]'
+                      : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                "
+              >
+                {{
+                  store.systemProxyActive
+                    ? 'Vectra 已接管'
+                    : store.systemProxyExternal
+                      ? '外部程序已改写'
+                      : '未由 Vectra 接管'
+                }}
               </span>
             </div>
-            <div class="text-xs text-[var(--text-muted)]">
-              接管全系统 TCP/UDP 流量，需要 Wintun 驱动与管理员权限
+            <div class="mt-0.5 text-xs text-[var(--text-muted)]">
+              当前系统状态：{{
+                store.systemProxyStatus?.osProxyEnabled
+                  ? `已开启 (${store.systemProxyStatus.osProxyServer ?? '自定义'})`
+                  : '未开启'
+              }}
+              <span v-if="store.systemProxyStatus?.backupSummary">
+                · 备份：{{ store.systemProxyStatus.backupSummary }}
+              </span>
             </div>
           </div>
-          <ToggleSwitch
-            :model-value="store.settings.tunMode"
-            @update:model-value="store.toggleTunMode"
-          />
+          <div class="flex items-center gap-2.5">
+            <button
+              type="button"
+              class="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              @click="store.restoreSystemProxyManual"
+            >
+              手动恢复原代理
+            </button>
+            <ToggleSwitch
+              :model-value="store.systemProxyActive"
+              :disabled="store.togglingSysProxy"
+              @update:model-value="store.toggleSystemProxy"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2 text-sm text-[var(--text-primary)]">
+              <span>TUN 虚拟网卡模式（独立于系统代理）</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[11px]"
+                :class="
+                  store.tunActive
+                    ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                "
+              >
+                {{ store.tunActive ? '网卡 Vectra 已启用' : '未启用' }}
+              </span>
+              <span
+                v-if="store.tunEnv"
+                class="rounded px-1.5 py-0.5 text-[11px]"
+                :class="
+                  store.tunEnv.isAdmin
+                    ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                    : 'bg-[var(--status-connecting-bg)] text-[var(--status-connecting)]'
+                "
+              >
+                {{ store.tunEnv.isAdmin ? '管理员权限已就绪' : '需要管理员权限' }}
+              </span>
+            </div>
+            <div class="mt-0.5 text-xs text-[var(--text-muted)]">
+              Wintun {{ store.tunEnv?.wintunVersion ?? '0.14.1' }}：{{
+                store.tunEnv?.wintunInstalled ? '已安装校验通过' : '未安装'
+              }}
+              <span
+                v-if="store.tunEnv && store.tunEnv.conflictingAdapters.length > 0"
+                class="text-[var(--status-error)]"
+              >
+                · 检测到潜在冲突网卡：{{ store.tunEnv.conflictingAdapters.join(', ') }}
+              </span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              v-if="store.tunEnv && !store.tunEnv.wintunInstalled"
+              type="button"
+              :disabled="store.installingWintun"
+              class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              @click="store.installWintunDriver"
+            >
+              <Loader2 v-if="store.installingWintun" class="h-3 w-3 animate-spin" />
+              {{ store.installingWintun ? '安装中…' : '安装 Wintun' }}
+            </button>
+            <button
+              v-if="store.tunEnv && !store.tunEnv.isAdmin"
+              type="button"
+              class="cursor-pointer rounded-lg border border-[var(--status-connecting)]/50 bg-[var(--status-connecting-bg)] px-2.5 py-1 text-xs font-medium text-[var(--status-connecting)]"
+              @click="store.relaunchAsAdmin"
+            >
+              以管理员重启
+            </button>
+            <ToggleSwitch
+              :model-value="store.tunActive || store.settings.tunMode"
+              :disabled="store.togglingTun"
+              @update:model-value="store.toggleTunMode"
+            />
+          </div>
         </div>
 
         <div class="grid grid-cols-1 gap-4 px-5 py-4 sm:grid-cols-3">

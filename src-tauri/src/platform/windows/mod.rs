@@ -1,10 +1,13 @@
 pub mod dpapi;
 pub mod process_guard;
+pub mod sysproxy;
+pub mod tray;
+pub mod tun;
 
 use super::PlatformCapabilities;
 
 /// Windows-specific platform capabilities.
-/// Note: TUN mode remains `tun_ready = false` until fully verified in Phase 4.
+/// Phase 4 enables full System Proxy management, System Tray, Autostart, and verified TUN mode.
 pub fn capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
         platform: "windows",
@@ -12,6 +15,6 @@ pub fn capabilities() -> PlatformCapabilities {
         supports_tray: true,
         supports_autostart: true,
         supports_tun: true,
-        tun_ready: false,
+        tun_ready: true,
     }
 }

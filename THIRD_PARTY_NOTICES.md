@@ -26,10 +26,12 @@ Vectra integrates or distributes certain independent third-party components unde
 ## 2. Optional Windows TUN Driver Library
 
 ### Wintun (WireGuard LLC)
-- **Role**: Official signed Windows Layer-3 TUN driver library (`wintun.dll`), used solely through its public C API by the external proxy core when TUN mode is enabled (planned integration in Phase 4).
-- **License**: WireGuard Prebuilt Binary Distribution License
+- **Role**: Official signed Windows Layer-3 TUN driver library (`wintun.dll`), used solely through its public C API by the external proxy core when TUN mode is enabled.
+- **Pinned Official Release**: `0.14.1` (`wintun-0.14.1.zip`, `bin/amd64/wintun.dll`)
+- **Official Zip SHA-256**: `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`
+- **License**: WireGuard Prebuilt Binary Distribution License (`licenses/WINTUN-LICENSE.txt`)
 - **Upstream Website**: https://www.wintun.net/
-- **Distribution Notice**: Only unmodified official signed binaries from WireGuard LLC will be distributed, accompanied by the original Wintun copyright and license notice (`licenses/WINTUN-LICENSE.txt`).
+- **Distribution Notice**: Only unmodified official signed binaries from WireGuard LLC are used, verified by SHA-256 before installation.
 
 ---
 

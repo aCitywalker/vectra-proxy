@@ -10,9 +10,10 @@ import {
   RefreshCw,
   Terminal,
   Loader2,
-  ShieldCheck,
   AlertTriangle,
+  X,
 } from 'lucide-vue-next'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import { useVectraStore } from '@/stores/useVectraStore'
 import { formatBytes, formatDuration, formatSpeed } from '@/utils/format'
 import type { ProxyMode } from '@/types'
@@ -24,7 +25,7 @@ const statusDisplay = computed(() => {
   switch (store.status) {
     case 'Connected':
       return {
-        label: '已连接',
+        label: '内核运行中',
         en: 'Connected',
         color: 'var(--status-connected)',
         bg: 'var(--status-connected-bg)',
@@ -77,7 +78,12 @@ const coreMissing = computed(
   () => store.coreInstallInfo !== null && !store.coreInstallInfo.installed,
 )
 
-// Lightweight pure-SVG sparkline path driven by live WebSocket `/traffic` downSpeed samples
+const sysProxyLabel = computed(() => {
+  if (store.systemProxyActive) return '已启用'
+  if (store.systemProxyExternal) return '外部代理接管'
+  return '尚未启用'
+})
+
 const sparklinePath = computed(() => {
   const pts = store.traffic.historyDownCurve
   const max = Math.max(...pts, 1)
@@ -108,23 +114,33 @@ async function handleQuickUpdateSub() {
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">首页</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          一键启停代理内核，实时掌控节点状态与网络流量
+          一键启停代理内核，清晰掌握内核、本地端口、Windows 系统代理与 TUN 接管状态
         </p>
       </div>
-      <div class="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-        <ShieldCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
-        <span>
-          本地代理端口：
-          <strong class="tabular-nums font-mono font-medium text-[var(--text-secondary)]">
-            {{
-              store.status === 'Connected'
-                ? `127.0.0.1:${store.activeMixedPort ?? store.settings.mixedPort}`
-                : '未监听'
-            }}
-          </strong>
-        </span>
+      <div class="flex items-center gap-2.5 text-xs text-[var(--text-secondary)]">
+        <span>Windows 系统代理</span>
+        <ToggleSwitch
+          :model-value="store.systemProxyActive"
+          :disabled="!store.coreRunning || store.togglingSysProxy"
+          @update:model-value="store.toggleSystemProxy"
+        />
       </div>
     </div>
+
+    <!-- Startup Proxy Auto-Recovery Notice -->
+    <section
+      v-if="store.recoveryNotice"
+      class="flex items-center justify-between gap-3 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-2.5 text-xs text-[var(--accent-text)]"
+    >
+      <span>{{ store.recoveryNotice }}</span>
+      <button
+        type="button"
+        class="cursor-pointer rounded p-0.5 hover:bg-black/10"
+        @click="store.recoveryNotice = null"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </section>
 
     <!-- Missing Core Install Prompt -->
     <section
@@ -232,6 +248,112 @@ async function handleQuickUpdateSub() {
           </button>
         </div>
       </div>
+
+      <!-- 4 Explicit Separated Takeover Statuses (never conflating Core vs OS Proxy vs TUN) -->
+      <div
+        class="mt-5 grid grid-cols-2 gap-3 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-4"
+      >
+        <div class="rounded-lg bg-[var(--bg-canvas)] px-3 py-2">
+          <div class="text-[11px] text-[var(--text-muted)]">代理内核</div>
+          <div class="mt-1 flex items-center gap-1.5 text-xs font-medium">
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="
+                store.coreRunning
+                  ? 'bg-[var(--status-connected)]'
+                  : 'bg-[var(--status-idle)]'
+              "
+            />
+            <span
+              :class="
+                store.coreRunning
+                  ? 'text-[var(--status-connected)]'
+                  : 'text-[var(--text-secondary)]'
+              "
+            >
+              {{ store.coreRunning ? '运行中' : '未启动' }}
+            </span>
+          </div>
+        </div>
+
+        <div class="rounded-lg bg-[var(--bg-canvas)] px-3 py-2">
+          <div class="text-[11px] text-[var(--text-muted)]">本地代理服务</div>
+          <div class="mt-1 flex items-center gap-1.5 text-xs font-medium">
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="
+                store.localProxyReady
+                  ? 'bg-[var(--status-connected)]'
+                  : 'bg-[var(--status-idle)]'
+              "
+            />
+            <span
+              class="tabular-nums truncate"
+              :class="
+                store.localProxyReady
+                  ? 'text-[var(--status-connected)]'
+                  : 'text-[var(--text-secondary)]'
+              "
+            >
+              {{
+                store.localProxyReady
+                  ? `已就绪 (:${store.activeMixedPort ?? store.settings.mixedPort})`
+                  : '未监听'
+              }}
+            </span>
+          </div>
+        </div>
+
+        <div class="rounded-lg bg-[var(--bg-canvas)] px-3 py-2">
+          <div class="text-[11px] text-[var(--text-muted)]">Windows 系统代理</div>
+          <div class="mt-1 flex items-center gap-1.5 text-xs font-medium">
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="
+                store.systemProxyActive
+                  ? 'bg-[var(--status-connected)]'
+                  : store.systemProxyExternal
+                    ? 'bg-[var(--status-connecting)]'
+                    : 'bg-[var(--status-idle)]'
+              "
+            />
+            <span
+              :class="
+                store.systemProxyActive
+                  ? 'text-[var(--status-connected)]'
+                  : store.systemProxyExternal
+                    ? 'text-[var(--status-connecting)]'
+                    : 'text-[var(--text-secondary)]'
+              "
+            >
+              {{ sysProxyLabel }}
+            </span>
+          </div>
+        </div>
+
+        <div class="rounded-lg bg-[var(--bg-canvas)] px-3 py-2">
+          <div class="text-[11px] text-[var(--text-muted)]">TUN 模式</div>
+          <div class="mt-1 flex items-center gap-1.5 text-xs font-medium">
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="
+                store.tunActive
+                  ? 'bg-[var(--status-connected)]'
+                  : 'bg-[var(--status-idle)]'
+              "
+            />
+            <span
+              :class="
+                store.tunActive
+                  ? 'text-[var(--status-connected)]'
+                  : 'text-[var(--text-secondary)]'
+              "
+            >
+              {{ store.tunActive ? '已启用 (Vectra)' : '尚未启用' }}
+            </span>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Traffic Telemetry Panel -->
@@ -285,7 +407,6 @@ async function handleQuickUpdateSub() {
         </div>
       </div>
 
-      <!-- Minimal inline SVG trend line -->
       <div class="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
         <span class="text-[11px] text-[var(--text-muted)]">近期下载速率趋势</span>
         <svg viewBox="0 0 220 42" class="h-9 w-[220px] overflow-visible">
@@ -304,7 +425,6 @@ async function handleQuickUpdateSub() {
     <!-- Quick Actions Bar -->
     <section class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <!-- Segmented Mode Switcher -->
         <div class="flex items-center gap-2">
           <span class="text-xs text-[var(--text-muted)]">代理模式</span>
           <div class="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
@@ -325,7 +445,6 @@ async function handleQuickUpdateSub() {
           </div>
         </div>
 
-        <!-- Direct Action Buttons -->
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"

@@ -2,5 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if std::env::args().any(|a| a == "--restore-proxy") {
+        if let Err(err) = vectra_lib::run_cli_restore_proxy() {
+            eprintln!("Vectra proxy recovery failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     vectra_lib::run()
 }

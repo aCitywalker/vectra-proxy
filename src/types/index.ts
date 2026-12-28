@@ -44,6 +44,7 @@ export interface PlatformCapabilities {
 
 export interface CoreInstallInfo {
   installed: boolean
+  integrityVerified: boolean
   version: string | null
   rawVersionOutput: string | null
   exePath: string
@@ -57,9 +58,39 @@ export interface CoreInstallInfo {
   manualInstallHint: string
 }
 
+export interface SystemProxyStatus {
+  enabledByVectra: boolean
+  osProxyEnabled: boolean
+  osProxyServer: string | null
+  osAutoConfigUrl: string | null
+  externallyModified: boolean
+  hasBackup: boolean
+  backupSummary: string | null
+}
+
+export interface RestoreProxyResponse {
+  outcome: 'restoredOriginal' | 'preservedExternalChange' | 'nothingToRestore'
+  status: SystemProxyStatus
+}
+
+export interface TunEnvironmentInfo {
+  isAdmin: boolean
+  wintunInstalled: boolean
+  wintunPath: string
+  wintunSha256: string | null
+  wintunVersion: string
+  deviceName: string
+  adapterActive: boolean
+  conflictingAdapters: string[]
+}
+
 export interface ConnectionStateSnapshot {
   status: ConnectionStatus
   coreRunning: boolean
+  localProxyReady: boolean
+  systemProxyEnabled: boolean
+  systemProxyExternal: boolean
+  tunEnabled: boolean
   corePid: number | null
   coreVersion: string | null
   mixedPort: number | null
@@ -70,6 +101,7 @@ export interface ConnectionStateSnapshot {
   mode: ProxyMode
   connectedSince: number | null
   error: string | null
+  recoveryNotice: string | null
 }
 
 export interface TrafficEventPayload {

@@ -1,4 +1,5 @@
 use crate::config::manager::ConfigManager;
+use crate::core::sysproxy_mgr::{RestoreOutcome, SystemProxyManager, SystemProxyStatus};
 use crate::database::logs_repo;
 use crate::database::runtime_state_repo::{
     add_history_traffic, get_or_create_api_secret, load_history_traffic,
@@ -7,7 +8,8 @@ use crate::database::{DataPaths, Database};
 use crate::platform::SecretStore;
 use crate::proxy::api_client::{DelayTestResult, MihomoApiClient};
 use crate::proxy::installer::{
-    download_and_install_official, inspect_installed_core, install_from_local_file, CoreInstallInfo,
+    download_and_install_official, inspect_installed_core_fast, install_from_local_file,
+    verify_and_cache_core, CoreInstallInfo,
 };
 use crate::proxy::process::{CoreLogLine, LogCallback, MihomoProcessManager};
 use crate::proxy::runtime_config::RuntimeConfigBuilder;
@@ -21,6 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
+#[cfg(target_os = "windows")]
+use crate::platform::windows::tun::{
+    detect_conflicting_vpn_adapters, download_and_install_wintun, inspect_tun_environment,
+    is_elevated_admin, relaunch_as_admin, stage_wintun_for_runtime,
+    verify_vectra_tun_adapter_exists, TunEnvironmentInfo,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ConnectionStatus {
     Disconnected,
@@ -30,11 +39,20 @@ pub enum ConnectionStatus {
     Error,
 }
 
+/// Complete, real-source-of-truth runtime snapshot clearly separating:
+/// 1. `core_running` (Mihomo process alive)
+/// 2. `local_proxy_ready` (local 127.0.0.1:<mixed_port> verified listening)
+/// 3. `system_proxy_enabled` (Windows registry Internet Settings owned by Vectra)
+/// 4. `tun_enabled` (Wintun virtual adapter `Vectra` verified created & active)
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStateSnapshot {
     pub status: ConnectionStatus,
     pub core_running: bool,
+    pub local_proxy_ready: bool,
+    pub system_proxy_enabled: bool,
+    pub system_proxy_external: bool,
+    pub tun_enabled: bool,
     pub core_pid: Option<u32>,
     pub core_version: Option<String>,
     pub mixed_port: Option<u16>,
@@ -45,6 +63,7 @@ pub struct ConnectionStateSnapshot {
     pub mode: String,
     pub connected_since: Option<i64>,
     pub error: Option<String>,
+    pub recovery_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,21 +144,23 @@ struct ActiveSession {
     controller_port: u16,
     mixed_port: u16,
     profile_id: String,
+    tun_active: bool,
     bg_cancel_tx: watch::Sender<bool>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// Central Phase 3 runtime orchestrator coordinating `ConfigManager`, `RuntimeConfigBuilder`,
-/// `MihomoProcessManager`, `MihomoApiClient`, and real-time WebSocket traffic/health tracking.
+/// Central runtime orchestrator coordinating `ConfigManager`, `RuntimeConfigBuilder`,
+/// `MihomoProcessManager`, `MihomoApiClient`, `SystemProxyManager`, and verified TUN mode.
 pub struct ProxyCore {
     db: Arc<Database>,
     paths: DataPaths,
     secrets: Arc<dyn SecretStore>,
     config_mgr: Arc<ConfigManager>,
     process_mgr: Arc<MihomoProcessManager>,
+    sysproxy_mgr: Arc<SystemProxyManager>,
     sink: Arc<dyn CoreEventSink>,
     state: Arc<Mutex<ConnectionStateSnapshot>>,
-    session_traffic: Arc<Mutex<(u64, u64)>>, // (session_up, session_down)
+    session_traffic: Arc<Mutex<(u64, u64)>>,
     session: AsyncMutex<Option<ActiveSession>>,
     op_lock: AsyncMutex<()>,
 }
@@ -152,6 +173,18 @@ impl ProxyCore {
         config_mgr: Arc<ConfigManager>,
         sink: Arc<dyn CoreEventSink>,
     ) -> Arc<Self> {
+        let sysproxy_mgr = Arc::new(SystemProxyManager::new(Arc::clone(&db)));
+        Self::with_sysproxy_manager(db, paths, secrets, config_mgr, sysproxy_mgr, sink)
+    }
+
+    pub fn with_sysproxy_manager(
+        db: Arc<Database>,
+        paths: DataPaths,
+        secrets: Arc<dyn SecretStore>,
+        config_mgr: Arc<ConfigManager>,
+        sysproxy_mgr: Arc<SystemProxyManager>,
+        sink: Arc<dyn CoreEventSink>,
+    ) -> Arc<Self> {
         let process_mgr = Arc::new(MihomoProcessManager::new(Arc::clone(&db), paths.clone()));
         let sink_for_log = Arc::clone(&sink);
         let log_cb: LogCallback = Arc::new(move |entry| {
@@ -159,20 +192,36 @@ impl ProxyCore {
         });
         process_mgr.set_log_callback(log_cb);
 
-        // Safe stale-process cleanup on startup (strictly scoped to Vectra's own exe path)
+        // 1. Safe stale-process cleanup (strictly scoped to Vectra's own exe path)
         process_mgr.cleanup_stale_process();
+
+        // 2. Startup system proxy auto-healing for previous abnormal exits
+        let recovery_notice = sysproxy_mgr.recover_on_startup();
+
+        // 3. Fast (<1ms) startup fingerprint check — NEVER blocks cold startup hashing 64MB synchronously!
+        let (fast_core_info, needs_reverify) = inspect_installed_core_fast(&db, &paths);
+        let sysproxy_status = sysproxy_mgr.get_status().ok();
 
         let initial_mode = config_mgr
             .get_settings()
             .map(|s| s.proxy_mode)
             .unwrap_or_else(|_| "rule".to_string());
-        let initial_version = inspect_installed_core(&paths).version;
 
         let initial_state = ConnectionStateSnapshot {
             status: ConnectionStatus::Disconnected,
             core_running: false,
+            local_proxy_ready: false,
+            system_proxy_enabled: sysproxy_status
+                .as_ref()
+                .map(|s| s.enabled_by_vectra)
+                .unwrap_or(false),
+            system_proxy_external: sysproxy_status
+                .as_ref()
+                .map(|s| s.externally_modified)
+                .unwrap_or(false),
+            tun_enabled: false,
             core_pid: None,
-            core_version: initial_version,
+            core_version: fast_core_info.version,
             mixed_port: None,
             controller_port: None,
             active_profile_id: None,
@@ -181,28 +230,54 @@ impl ProxyCore {
             mode: initial_mode,
             connected_since: None,
             error: None,
+            recovery_notice,
         };
 
-        Arc::new(Self {
+        let core = Arc::new(Self {
             db,
             paths,
             secrets,
             config_mgr,
             process_mgr,
+            sysproxy_mgr,
             sink,
             state: Arc::new(Mutex::new(initial_state)),
             session_traffic: Arc::new(Mutex::new((0, 0))),
             session: AsyncMutex::new(None),
             op_lock: AsyncMutex::new(()),
-        })
+        });
+
+        // If binary exists without a matching cached fingerprint (first run or file changed),
+        // trigger non-blocking asynchronous SHA-256 verification right away!
+        if needs_reverify {
+            let core_bg = Arc::clone(&core);
+            std::thread::spawn(move || {
+                if let Ok(verified) = verify_and_cache_core(&core_bg.db, &core_bg.paths) {
+                    core_bg.update_state(|s| {
+                        s.core_version = verified.version.clone();
+                    });
+                }
+            });
+        }
+
+        core
     }
 
     pub fn get_state(&self) -> ConnectionStateSnapshot {
+        // Refresh live Windows system proxy status cleanly on read
+        if let Ok(sp) = self.sysproxy_mgr.get_status() {
+            let mut guard = self.state.lock().unwrap();
+            guard.system_proxy_enabled = sp.enabled_by_vectra;
+            guard.system_proxy_external = sp.externally_modified;
+            return guard.clone();
+        }
         self.state.lock().unwrap().clone()
     }
 
     pub fn get_core_install_info(&self) -> CoreInstallInfo {
-        inspect_installed_core(&self.paths)
+        // Full verified lookup when user explicitly opens Settings / checks core info
+        verify_and_cache_core(&self.db, &self.paths)
+            .unwrap_or_else(|_| inspect_installed_core_fast(&self.db, &self.paths).0)
     }
 
     pub async fn install_official_core(&self) -> AppResult<CoreInstallInfo> {
@@ -212,7 +287,7 @@ impl ProxyCore {
                 "请先断开代理并停止当前内核运行，再安装或更新内核",
             ));
         }
-        let info = download_and_install_official(&self.paths).await?;
+        let info = download_and_install_official(&self.db, &self.paths).await?;
         self.update_state(|s| {
             s.core_version = info.version.clone();
         });
@@ -235,7 +310,7 @@ impl ProxyCore {
                 "请先断开代理并停止当前内核运行，再替换内核文件",
             ));
         }
-        let info = install_from_local_file(&self.paths, src_path)?;
+        let info = install_from_local_file(&self.db, &self.paths, src_path)?;
         self.update_state(|s| {
             s.core_version = info.version.clone();
         });
@@ -273,13 +348,11 @@ impl ProxyCore {
         }
     }
 
-    /// Runs `RuntimeConfigBuilder` + `mihomo -t` check against the currently active profile
-    /// without starting the daemon.
     pub fn check_active_config(&self) -> AppResult<String> {
         let inputs = self.config_mgr.get_active_runtime_inputs()?;
         let secret = get_or_create_api_secret(&self.db, self.secrets.as_ref())?;
         let controller_port = find_free_loopback_port(19090)?;
-        let built = RuntimeConfigBuilder::build(&inputs, controller_port, &secret)?;
+        let built = RuntimeConfigBuilder::build(&inputs, controller_port, &secret, false)?;
         RuntimeConfigBuilder::validate_with_mihomo(
             &self.paths.core_exe_path(),
             &self.paths.runtime_dir,
@@ -287,17 +360,175 @@ impl ProxyCore {
         )
     }
 
-    /// Executes the full 10-step verified connection flow.
-    pub async fn connect(self: &Arc<Self>) -> AppResult<ConnectionStateSnapshot> {
-        let _op = self.op_lock.lock().await;
+    // --- System Proxy Independent Controls (Phase 4 Part 1) ---
 
-        if self.get_state().status == ConnectionStatus::Connected && self.process_mgr.is_running().await {
+    pub fn get_system_proxy_status(&self) -> AppResult<SystemProxyStatus> {
+        self.sysproxy_mgr.get_status()
+    }
+
+    pub async fn set_system_proxy_enabled(&self, enabled: bool) -> AppResult<SystemProxyStatus> {
+        // Persist user's preference in SQLite settings
+        let mut settings = self.config_mgr.get_settings()?;
+        settings.system_proxy = enabled;
+        self.config_mgr.update_settings(settings.clone())?;
+
+        if enabled {
+            let mixed_port = self
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.mixed_port)
+                .ok_or_else(|| {
+                    AppError::new(
+                        "SYSPROXY_REQUIRES_CORE",
+                        "请先在首页启动代理内核，再开启 Windows 系统代理（避免指向未监听端口导致断网）",
+                    )
+                })?;
+            let status = self.sysproxy_mgr.enable(mixed_port)?;
+            self.update_state(|s| {
+                s.system_proxy_enabled = status.enabled_by_vectra;
+                s.system_proxy_external = status.externally_modified;
+            });
+            Ok(status)
+        } else {
+            let (_outcome, status) = self.sysproxy_mgr.disable_if_owned()?;
+            self.update_state(|s| {
+                s.system_proxy_enabled = status.enabled_by_vectra;
+                s.system_proxy_external = status.externally_modified;
+            });
+            Ok(status)
+        }
+    }
+
+    pub fn restore_system_proxy_manual(&self) -> AppResult<(RestoreOutcome, SystemProxyStatus)> {
+        let (outcome, status) = self.sysproxy_mgr.force_restore_manual()?;
+        self.update_state(|s| {
+            s.system_proxy_enabled = status.enabled_by_vectra;
+            s.system_proxy_external = status.externally_modified;
+        });
+        Ok((outcome, status))
+    }
+
+    // --- TUN Mode Controls (Phase 4 Part 4) ---
+
+    #[cfg(target_os = "windows")]
+    pub fn get_tun_environment(&self) -> TunEnvironmentInfo {
+        inspect_tun_environment(&self.paths)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub async fn install_wintun(&self) -> AppResult<TunEnvironmentInfo> {
+        let info = download_and_install_wintun(&self.paths).await?;
+        let _ = logs_repo::append_log(
+            &self.db,
+            "info",
+            "app",
+            &format!("已下载并通过 SHA-256 校验安装官方 Wintun {} 驱动库", info.wintun_version),
+        );
+        Ok(info)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn request_admin_relaunch(&self) -> AppResult<()> {
+        relaunch_as_admin()
+    }
+
+    /// Toggles TUN mode with strict prerequisite verification (Admin + Wintun + Conflict Check)
+    /// and automatic rollback to previous non-TUN state if virtual adapter creation fails.
+    pub async fn set_tun_mode_enabled(
+        self: &Arc<Self>,
+        enabled: bool,
+    ) -> AppResult<ConnectionStateSnapshot> {
+        if !enabled {
+            let mut settings = self.config_mgr.get_settings()?;
+            settings.tun_mode = false;
+            self.config_mgr.update_settings(settings)?;
+
+            if self.get_state().status == ConnectionStatus::Connected {
+                return self.restart().await;
+            }
+            self.update_state(|s| s.tun_enabled = false);
             return Ok(self.get_state());
         }
 
-        // 1. Check installed Mihomo binary
-        let core_info = inspect_installed_core(&self.paths);
-        if !core_info.installed {
+        // Strict pre-checks BEFORE persisting or claiming TUN enabled
+        #[cfg(target_os = "windows")]
+        {
+            if !is_elevated_admin() {
+                return Err(AppError::new(
+                    "TUN_REQUIRES_ADMIN",
+                    "开启 TUN 虚拟网卡模式需要 Windows 管理员权限，请点击「以管理员身份重启」后再试",
+                ));
+            }
+            stage_wintun_for_runtime(&self.paths)?;
+            let conflicts = detect_conflicting_vpn_adapters();
+            if !conflicts.is_empty() {
+                return Err(AppError::with_detail(
+                    "TUN_VPN_CONFLICT",
+                    format!(
+                        "检测到可能冲突的 VPN/虚拟网卡（{}），请先关闭其他 VPN 客户端后再开启 TUN 模式",
+                        conflicts.join(", ")
+                    ),
+                    conflicts.join(", "),
+                ));
+            }
+        }
+
+        let mut settings = self.config_mgr.get_settings()?;
+        let prev_tun = settings.tun_mode;
+        settings.tun_mode = true;
+        self.config_mgr.update_settings(settings)?;
+
+        if self.get_state().status == ConnectionStatus::Connected {
+            match self.restart().await {
+                Ok(snap) if snap.tun_enabled => Ok(snap),
+                Ok(_) => {
+                    // Roll back cleanly if TUN adapter did not come online
+                    let mut revert = self.config_mgr.get_settings()?;
+                    revert.tun_mode = prev_tun;
+                    let _ = self.config_mgr.update_settings(revert);
+                    let _ = self.restart().await;
+                    Err(AppError::new(
+                        "TUN_ADAPTER_VERIFY_FAILED",
+                        "未检测到 Vectra TUN 虚拟网卡生效，已自动回滚关闭 TUN 模式",
+                    ))
+                }
+                Err(e) => {
+                    // Roll back cleanly on startup failure
+                    let mut revert = self.config_mgr.get_settings()?;
+                    revert.tun_mode = prev_tun;
+                    let _ = self.config_mgr.update_settings(revert);
+                    let _ = self.connect().await;
+                    Err(AppError::with_detail(
+                        "TUN_ENABLE_ROLLBACK",
+                        format!("开启 TUN 模式失败，已自动回滚：{}", e.message),
+                        e.detail.unwrap_or_default(),
+                    ))
+                }
+            }
+        } else {
+            Ok(self.get_state())
+        }
+    }
+
+    // --- Full Verified Connection Flow ---
+
+    pub async fn connect(self: &Arc<Self>) -> AppResult<ConnectionStateSnapshot> {
+        let _op = self.op_lock.lock().await;
+        self.connect_inner().await
+    }
+
+    async fn connect_inner(self: &Arc<Self>) -> AppResult<ConnectionStateSnapshot> {
+        if self.get_state().status == ConnectionStatus::Connected
+            && self.process_mgr.is_running().await
+        {
+            return Ok(self.get_state());
+        }
+
+        // 1. Verify Mihomo binary integrity (fast cache hit if unchanged; full SHA-256 if changed)
+        let core_info = verify_and_cache_core(&self.db, &self.paths)?;
+        if !core_info.installed || !core_info.integrity_verified {
             let err = AppError::new(
                 "CORE_NOT_INSTALLED",
                 "尚未安装 Mihomo 代理内核，请先在「设置 → 内核设置」点击一键安装或手动导入内核",
@@ -306,7 +537,7 @@ impl ProxyCore {
             return Err(err);
         }
 
-        // 2. Fetch active profile & settings from Phase 2 ConfigManager
+        // 2. Fetch active profile & settings
         let inputs = match self.config_mgr.get_active_runtime_inputs() {
             Ok(v) => v,
             Err(e) => {
@@ -315,14 +546,52 @@ impl ProxyCore {
             }
         };
 
-        // 3. Check local proxy mixed port availability (do not silently collide!)
+        // 3. Determine whether TUN should be enabled (strictly gated by Admin + Wintun + no conflicts)
+        let mut requested_tun = inputs.settings.tun_mode;
+        if requested_tun {
+            #[cfg(target_os = "windows")]
+            {
+                if !is_elevated_admin() {
+                    let mut revert = inputs.settings.clone();
+                    revert.tun_mode = false;
+                    let _ = self.config_mgr.update_settings(revert);
+                    requested_tun = false;
+                    let _ = logs_repo::append_log(
+                        &self.db,
+                        "warning",
+                        "app",
+                        "当前非管理员权限，已自动回退关闭 TUN 模式并以标准代理模式启动",
+                    );
+                } else if let Err(e) = stage_wintun_for_runtime(&self.paths) {
+                    let mut revert = inputs.settings.clone();
+                    revert.tun_mode = false;
+                    let _ = self.config_mgr.update_settings(revert);
+                    self.set_error(&e.message);
+                    return Err(e);
+                } else {
+                    let conflicts = detect_conflicting_vpn_adapters();
+                    if !conflicts.is_empty() {
+                        let msg = format!(
+                            "检测到冲突的 VPN 网卡（{}），已阻止开启 TUN 并自动回滚",
+                            conflicts.join(", ")
+                        );
+                        let mut revert = inputs.settings.clone();
+                        revert.tun_mode = false;
+                        let _ = self.config_mgr.update_settings(revert);
+                        self.set_error(&msg);
+                        return Err(AppError::new("TUN_VPN_CONFLICT", msg));
+                    }
+                }
+            }
+        }
+
+        // 4. Check local proxy port availability
         let mixed_port = inputs.settings.mixed_port;
         if let Err(e) = ensure_loopback_port_available(mixed_port) {
             self.set_error(&e.message);
             return Err(e);
         }
 
-        // Allocate free loopback API controller port (strictly 127.0.0.1)
         let controller_port = match find_free_loopback_port(19090) {
             Ok(p) => p,
             Err(e) => {
@@ -339,7 +608,7 @@ impl ProxyCore {
             s.mode = inputs.settings.proxy_mode.clone();
         });
 
-        // 4. Generate per-install DPAPI-protected random API secret & build runtime.yaml
+        // 5. Build isolated runtime.yaml
         let api_secret = match get_or_create_api_secret(&self.db, self.secrets.as_ref()) {
             Ok(sec) => sec,
             Err(e) => {
@@ -348,19 +617,21 @@ impl ProxyCore {
             }
         };
 
-        let built = match RuntimeConfigBuilder::build(&inputs, controller_port, &api_secret) {
-            Ok(b) => b,
-            Err(e) => {
-                self.set_error(&e.message);
-                return Err(e);
-            }
-        };
+        let built =
+            match RuntimeConfigBuilder::build(&inputs, controller_port, &api_secret, requested_tun)
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    self.set_error(&e.message);
+                    return Err(e);
+                }
+            };
 
         for notice in &built.conflict_notices {
             let _ = logs_repo::append_log(&self.db, "info", "app", notice);
         }
 
-        // 5. Run Mihomo pre-flight config check (`-t`)
+        // 6. Run Mihomo pre-flight check (`-t`)
         if let Err(e) = RuntimeConfigBuilder::validate_with_mihomo(
             &self.paths.core_exe_path(),
             &self.paths.runtime_dir,
@@ -370,7 +641,7 @@ impl ProxyCore {
             return Err(e);
         }
 
-        // 6. Launch Mihomo independent process
+        // 7. Start Mihomo independent process
         let pid = match self.process_mgr.start(&built.runtime_yaml_path, None).await {
             Ok(p) => p,
             Err(e) => {
@@ -379,7 +650,7 @@ impl ProxyCore {
             }
         };
 
-        // 7. Wait for Mihomo REST API readiness (`GET /version`)
+        // 8. Wait for API readiness
         let api = match MihomoApiClient::new(controller_port, api_secret) {
             Ok(c) => c,
             Err(e) => {
@@ -389,32 +660,82 @@ impl ProxyCore {
             }
         };
 
-        let version_info = match wait_for_api_ready(&api, &self.process_mgr, Duration::from_secs(6)).await {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self.process_mgr.stop().await;
-                self.set_error(&e.message);
-                return Err(e);
-            }
-        };
+        let version_info =
+            match wait_for_api_ready(&api, &self.process_mgr, Duration::from_secs(6)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.process_mgr.stop().await;
+                    self.set_error(&e.message);
+                    return Err(e);
+                }
+            };
 
-        // 8. Verify proxy listening port is actually accepting TCP connections
+        // 9. Verify local proxy port listening
         if let Err(e) = wait_for_proxy_port_ready(mixed_port, Duration::from_secs(3)).await {
             let _ = self.process_mgr.stop().await;
             self.set_error(&e.message);
             return Err(e);
         }
 
-        // 9. Apply persisted user node selections (best-effort for groups present in live core)
+        // 10. If TUN was requested, verify the real `Vectra` Windows Wintun adapter came online!
+        let mut tun_verified = false;
+        if requested_tun {
+            #[cfg(target_os = "windows")]
+            {
+                for _ in 0..15 {
+                    if verify_vectra_tun_adapter_exists() {
+                        tun_verified = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            if !tun_verified {
+                let _ = self.process_mgr.stop().await;
+                let mut revert = inputs.settings.clone();
+                revert.tun_mode = false;
+                let _ = self.config_mgr.update_settings(revert);
+                let err = AppError::new(
+                    "TUN_ADAPTER_VERIFY_FAILED",
+                    "代理内核未能成功创建 Vectra TUN 虚拟网卡，已自动停止并回滚 TUN 开关",
+                );
+                self.set_error(&err.message);
+                return Err(err);
+            }
+        }
+
+        // 11. Apply persisted node selections
         for (group_name, selected_node) in &inputs.saved_selections {
             let _ = api.select_proxy(group_name, selected_node).await;
         }
-
-        // Fetch live groups to determine true active node
-        let groups = build_live_groups(&api, &inputs.profile_id, &self.config_mgr).await.unwrap_or_default();
+        let groups = build_live_groups(&api, &inputs.profile_id, &self.config_mgr)
+            .await
+            .unwrap_or_default();
         let active_node = resolve_active_node_label(&inputs.settings.proxy_mode, &groups);
 
-        // Reset current-session counters before spawning single traffic/health watcher
+        // 12. If user enabled System Proxy preference (and not strictly TUN-only error), apply safely with snapshot!
+        let mut sysproxy_enabled = false;
+        let mut sysproxy_external = false;
+        if inputs.settings.system_proxy {
+            match self.sysproxy_mgr.enable(mixed_port) {
+                Ok(sp) => {
+                    sysproxy_enabled = sp.enabled_by_vectra;
+                    sysproxy_external = sp.externally_modified;
+                }
+                Err(e) => {
+                    let _ = logs_repo::append_log(
+                        &self.db,
+                        "warning",
+                        "app",
+                        &format!("代理内核已就绪，但自动开启系统代理失败：{}", e.message),
+                    );
+                }
+            }
+        } else if let Ok(sp) = self.sysproxy_mgr.get_status() {
+            sysproxy_enabled = sp.enabled_by_vectra;
+            sysproxy_external = sp.externally_modified;
+        }
+
         {
             let mut tr = self.session_traffic.lock().unwrap();
             *tr = (0, 0);
@@ -425,7 +746,6 @@ impl ProxyCore {
 
         {
             let mut sess = self.session.lock().await;
-            // Cancel any leftover task defensively (prevents duplicate tasks)
             if let Some(prev) = sess.take() {
                 let _ = prev.bg_cancel_tx.send(true);
                 if let Some(h) = prev.bg_task {
@@ -437,6 +757,7 @@ impl ProxyCore {
                 controller_port,
                 mixed_port,
                 profile_id: inputs.profile_id.clone(),
+                tun_active: tun_verified,
                 bg_cancel_tx: cancel_tx,
                 bg_task: Some(bg_task),
             });
@@ -446,6 +767,10 @@ impl ProxyCore {
         self.update_state(|s| {
             s.status = ConnectionStatus::Connected;
             s.core_running = true;
+            s.local_proxy_ready = true;
+            s.system_proxy_enabled = sysproxy_enabled;
+            s.system_proxy_external = sysproxy_external;
+            s.tun_enabled = tun_verified;
             s.core_pid = Some(pid);
             s.core_version = Some(version_info.version.clone());
             s.mixed_port = Some(mixed_port);
@@ -463,8 +788,11 @@ impl ProxyCore {
             "info",
             "app",
             &format!(
-                "代理内核已就绪（Mihomo {}，本地混合端口 127.0.0.1:{}，配置「{}」）",
-                version_info.version, mixed_port, inputs.profile_name
+                "代理已连接（Mihomo {}，本地端口 127.0.0.1:{}，系统代理：{}，TUN：{}）",
+                version_info.version,
+                mixed_port,
+                if sysproxy_enabled { "已开启" } else { "未开启" },
+                if tun_verified { "已开启" } else { "未开启" }
             ),
         );
 
@@ -481,7 +809,21 @@ impl ProxyCore {
             s.status = ConnectionStatus::Stopping;
         });
 
-        // 1. Cancel background WebSocket traffic & health task cleanly
+        // 1. Restore pre-Vectra Windows system proxy FIRST (only if owned by Vectra!)
+        let sp_after = match self.sysproxy_mgr.disable_if_owned() {
+            Ok((_, sp)) => Some(sp),
+            Err(e) => {
+                let _ = logs_repo::append_log(
+                    &self.db,
+                    "warning",
+                    "app",
+                    &format!("恢复系统代理时发生警告：{}", e.message),
+                );
+                None
+            }
+        };
+
+        // 2. Cancel background WebSocket traffic & health task cleanly
         if let Some(sess) = self.session.lock().await.take() {
             let _ = sess.bg_cancel_tx.send(true);
             if let Some(handle) = sess.bg_task {
@@ -489,7 +831,7 @@ impl ProxyCore {
             }
         }
 
-        // 2. Persist current-session traffic into historical totals
+        // 3. Persist current-session traffic into historical totals
         let (session_up, session_down) = {
             let mut tr = self.session_traffic.lock().unwrap();
             let pair = *tr;
@@ -500,7 +842,7 @@ impl ProxyCore {
             let _ = add_history_traffic(&self.db, session_up, session_down);
         }
 
-        // 3. Stop Mihomo child process
+        // 4. Stop Mihomo child process (also cleans up Wintun adapter & routes if TUN was active)
         self.process_mgr.stop().await?;
 
         let hist = load_history_traffic(&self.db).unwrap_or_default();
@@ -517,6 +859,13 @@ impl ProxyCore {
         self.update_state(|s| {
             s.status = ConnectionStatus::Disconnected;
             s.core_running = false;
+            s.local_proxy_ready = false;
+            s.system_proxy_enabled = sp_after.as_ref().map(|x| x.enabled_by_vectra).unwrap_or(false);
+            s.system_proxy_external = sp_after
+                .as_ref()
+                .map(|x| x.externally_modified)
+                .unwrap_or(false);
+            s.tun_enabled = false;
             s.core_pid = None;
             s.mixed_port = None;
             s.controller_port = None;
@@ -524,17 +873,19 @@ impl ProxyCore {
             s.error = None;
         });
 
-        let _ = logs_repo::append_log(&self.db, "info", "app", "已停止代理内核并断开本地代理服务");
+        let _ = logs_repo::append_log(&self.db, "info", "app", "已安全断开代理并清理运行状态");
         Ok(self.get_state())
     }
 
     pub async fn restart(self: &Arc<Self>) -> AppResult<ConnectionStateSnapshot> {
-        self.disconnect().await?;
-        self.connect().await
+        let _op = self.op_lock.lock().await;
+        self.disconnect_inner().await?;
+        self.connect_inner().await
     }
 
-    /// Synchronous shutdown hook invoked on app exit to ensure zero orphan Mihomo processes.
+    /// Synchronous shutdown hook invoked on app exit: restores owned system proxy AND stops Mihomo.
     pub fn shutdown_sync(&self) {
+        let _ = self.sysproxy_mgr.disable_if_owned();
         let (session_up, session_down) = *self.session_traffic.lock().unwrap();
         if session_up > 0 || session_down > 0 {
             let _ = add_history_traffic(&self.db, session_up, session_down);
@@ -553,7 +904,6 @@ impl ProxyCore {
         let (api, profile_id) = self.require_active_api().await?;
         api.select_proxy(group_name, node_name).await?;
 
-        // Persist verified node selection in SQLite so it restores across restarts
         self.config_mgr
             .save_proxy_selection(&profile_id, group_name, node_name)?;
 
@@ -598,7 +948,6 @@ impl ProxyCore {
             .find(|g| g.name == group_name)
             .ok_or_else(|| AppError::new("GROUP_NOT_FOUND", format!("未找到策略组「{group_name}」")))?;
 
-        // Bounded concurrency (max 6 concurrent delay checks) to keep CPU/sockets lightweight
         let sem = Arc::new(tokio::sync::Semaphore::new(6));
         let mut handles = Vec::with_capacity(target.nodes.len());
         let url_owned = test_url.map(ToString::to_string);
@@ -630,12 +979,10 @@ impl ProxyCore {
             return Err(AppError::new("INVALID_MODE", "不支持的代理模式"));
         }
 
-        // Persist user preference in SQLite first
         let mut settings = self.config_mgr.get_settings()?;
         settings.proxy_mode = mode.to_string();
         self.config_mgr.update_settings(settings)?;
 
-        // If Mihomo is running, hot-patch mode via PATCH /configs and verify
         if let Some(sess) = self.session.lock().await.as_ref() {
             sess.api.patch_mode(mode).await?;
             let cfg = sess.api.get_configs().await?;
@@ -734,7 +1081,7 @@ impl ProxyCore {
         Ok(env
             .rules
             .into_iter()
-            .take(300) // Cap payload size for snappy UI rendering
+            .take(300)
             .enumerate()
             .map(|(idx, r)| LiveRuleItem {
                 id: idx + 1,
@@ -749,21 +1096,25 @@ impl ProxyCore {
             .collect())
     }
 
-    pub async fn get_live_api_client_for_test(&self) -> Option<MihomoApiClient> {
-        self.session.lock().await.as_ref().map(|s| s.api.clone())
+    pub fn process_manager(&self) -> &Arc<MihomoProcessManager> {
+        &self.process_mgr
     }
 
-    pub async fn get_active_mixed_port(&self) -> Option<u16> {
-        self.session.lock().await.as_ref().map(|s| s.mixed_port)
+    pub fn sysproxy_manager(&self) -> &Arc<SystemProxyManager> {
+        &self.sysproxy_mgr
+    }
+
+    pub async fn is_tun_active(&self) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.tun_active)
+            .unwrap_or(false)
     }
 
     pub async fn get_active_controller_port(&self) -> Option<u16> {
         self.session.lock().await.as_ref().map(|s| s.controller_port)
-    }
-
-    /// Exposes the underlying `MihomoProcessManager` strictly for backend integration tests.
-    pub fn process_manager(&self) -> &Arc<MihomoProcessManager> {
-        &self.process_mgr
     }
 
     async fn require_active_api(&self) -> AppResult<(MihomoApiClient, String)> {
@@ -780,6 +1131,7 @@ impl ProxyCore {
         cancel_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let process_mgr = Arc::clone(&self.process_mgr);
+        let sysproxy_mgr = Arc::clone(&self.sysproxy_mgr);
         let db = Arc::clone(&self.db);
         let state = Arc::clone(&self.state);
         let session_traffic = Arc::clone(&self.session_traffic);
@@ -794,13 +1146,19 @@ impl ProxyCore {
                     break;
                 }
 
-                // Check if Mihomo exited unexpectedly before (re)connecting WS
                 if let Some(exit_code) = process_mgr.poll_exit().await {
-                    let msg = format!("代理内核意外退出（退出码 {exit_code:?}），连接已中断");
+                    // Safely restore Windows system proxy on unexpected Mihomo crash so user doesn't lose internet!
+                    let _ = sysproxy_mgr.disable_if_owned();
+                    let msg = format!(
+                        "代理内核意外退出（退出码 {exit_code:?}），已自动恢复修改前的系统代理设置"
+                    );
                     let snapshot = {
                         let mut st = state.lock().unwrap();
                         st.status = ConnectionStatus::Error;
                         st.core_running = false;
+                        st.local_proxy_ready = false;
+                        st.system_proxy_enabled = false;
+                        st.tun_enabled = false;
                         st.core_pid = None;
                         st.connected_since = None;
                         st.error = Some(msg.clone());
@@ -846,16 +1204,10 @@ impl ProxyCore {
                     })
                     .await;
 
-                if *cancel_rx.borrow() {
+                if *cancel_rx.borrow() || stream_res.is_ok() {
                     break;
                 }
 
-                // If stream succeeded cleanly (cancelled), break; otherwise reconnect with backoff
-                if stream_res.is_ok() {
-                    break;
-                }
-
-                // Emit zero-speed disconnected WS notice while attempting reconnect
                 let (su, sd) = *session_traffic.lock().unwrap();
                 sink.emit_traffic(&TrafficEventPayload {
                     up_speed: 0,
@@ -867,7 +1219,6 @@ impl ProxyCore {
                     ws_connected: false,
                 });
 
-                // Wait for backoff or cancellation
                 let mut cancel_wait = cancel_rx.clone();
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -895,6 +1246,8 @@ impl ProxyCore {
         self.update_state(|s| {
             s.status = ConnectionStatus::Error;
             s.core_running = false;
+            s.local_proxy_ready = false;
+            s.tun_enabled = false;
             s.error = Some(message.to_string());
         });
     }
@@ -987,7 +1340,6 @@ async fn build_live_groups(
     let env = api.get_proxies().await?;
     let map = &env.proxies;
 
-    // Preserve profile group ordering when available
     let preferred_order: Vec<String> = config_mgr
         .get_profile_nodes_preview(profile_id)
         .map(|p| p.groups.into_iter().map(|g| g.name).collect())
@@ -1007,7 +1359,6 @@ async fn build_live_groups(
         .map(|item| item.name.clone())
         .collect();
 
-    // Sort groups by preferred YAML order, then alphabetically
     let order_index: HashMap<&str, usize> = preferred_order
         .iter()
         .enumerate()
@@ -1019,7 +1370,6 @@ async fn build_live_groups(
         ia.cmp(&ib).then_with(|| a.cmp(b))
     });
 
-    // Fallback to GLOBAL if config defined proxies without any custom proxy-groups
     if group_names.is_empty() && map.contains_key("GLOBAL") {
         group_names.push("GLOBAL".to_string());
     }
@@ -1063,13 +1413,11 @@ fn resolve_active_node_label(mode: &str, groups: &[LiveProxyGroup]) -> Option<St
     if mode.eq_ignore_ascii_case("direct") {
         return Some("直连（Direct）".to_string());
     }
-    groups
-        .first()
-        .map(|g| {
-            if g.selected.is_empty() {
-                g.name.clone()
-            } else {
-                g.selected.clone()
-            }
-        })
+    groups.first().map(|g| {
+        if g.selected.is_empty() {
+            g.name.clone()
+        } else {
+            g.selected.clone()
+        }
+    })
 }

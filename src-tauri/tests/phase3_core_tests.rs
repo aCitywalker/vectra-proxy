@@ -13,8 +13,10 @@ use vectra_lib::core::proxy_core::{
     ConnectionStateSnapshot, ConnectionStatus, CoreEventSink, ProxyCore, TrafficEventPayload,
     find_free_loopback_port,
 };
+use vectra_lib::core::sysproxy_mgr::SystemProxyManager;
 use vectra_lib::database::{DataPaths, Database};
 use vectra_lib::platform::create_default_secret_store;
+use vectra_lib::platform::windows::sysproxy::WindowsRegistryProxy;
 use vectra_lib::proxy::api_client::MihomoApiClient;
 use vectra_lib::proxy::process::CoreLogLine;
 use vectra_lib::proxy::runtime_config::RuntimeConfigBuilder;
@@ -148,7 +150,19 @@ fn create_stack(
     config_mgr.update_settings(settings).unwrap();
 
     let sink = RecordingSink::new();
-    let core = ProxyCore::new(db, paths, secrets, Arc::clone(&config_mgr), sink.clone());
+    let test_reg = WindowsRegistryProxy::with_test_subkey(format!(
+        r"Software\VectraTest\P3_{}",
+        Uuid::new_v4()
+    ));
+    let sysproxy_mgr = Arc::new(SystemProxyManager::with_registry(Arc::clone(&db), test_reg));
+    let core = ProxyCore::with_sysproxy_manager(
+        db,
+        paths,
+        secrets,
+        Arc::clone(&config_mgr),
+        sysproxy_mgr,
+        sink.clone(),
+    );
     (config_mgr, core, sink)
 }
 

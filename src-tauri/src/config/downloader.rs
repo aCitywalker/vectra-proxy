@@ -1,6 +1,6 @@
 use crate::utils::error::{AppError, AppResult};
 use crate::utils::redact::mask_url;
-use reqwest::Client;
+use reqwest::{Client, Proxy};
 use std::time::Duration;
 use url::Url;
 
@@ -56,22 +56,34 @@ impl SubscriptionDownloader {
 
     /// Downloads subscription content with strict HTTPS certificate validation,
     /// bounded connect/read/total timeouts, and response size limit.
-    /// Never leaks raw subscription URLs or credentials into returned errors.
+    /// Automatically respects active Windows system proxy for non-loopback targets.
     pub async fn fetch(&self, raw_url: &str) -> AppResult<String> {
         let parsed = Self::validate_subscription_url(raw_url)?;
         let masked = mask_url(raw_url);
+        let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
 
-        // Strict TLS validation via system native roots (never disables cert checks)
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .use_rustls_tls()
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
             .timeout(self.total_timeout)
-            .user_agent("ClashMeta/1.19 Vectra/0.1")
-            .build()
-            .map_err(|e| {
-                AppError::with_detail("HTTP_CLIENT_INIT_FAILED", "初始化订阅下载客户端失败", e.to_string())
-            })?;
+            .user_agent("ClashMeta/1.19 Vectra/0.1");
+
+        if is_loopback {
+            builder = builder.no_proxy();
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some(sys_proxy) = crate::platform::windows::sysproxy::active_windows_http_proxy_url()
+            {
+                if let Ok(p) = Proxy::all(&sys_proxy) {
+                    builder = builder.proxy(p);
+                }
+            }
+        }
+
+        let client = builder.build().map_err(|e| {
+            AppError::with_detail("HTTP_CLIENT_INIT_FAILED", "初始化订阅下载客户端失败", e.to_string())
+        })?;
 
         let mut resp = client.get(parsed).send().await.map_err(|e| {
             if e.is_timeout() {

@@ -18,7 +18,7 @@ pub fn get_app_meta() -> AppMeta {
     AppMeta {
         name: "Vectra",
         version: env!("CARGO_PKG_VERSION"),
-        phase: "Phase 3 · 代理内核就绪",
+        phase: "Phase 4 · Windows 系统集成",
         data_mode: "live",
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -45,11 +45,12 @@ mod tests {
     }
 
     #[test]
-    fn platform_capabilities_keep_tun_disabled_until_phase4() {
+    fn platform_capabilities_enable_windows_system_features_in_phase4() {
         let caps = get_platform_capabilities();
         assert_eq!(caps.platform, "windows");
         assert!(caps.supports_system_proxy);
         assert!(caps.supports_tray);
-        assert!(!caps.tun_ready);
+        assert!(caps.supports_autostart);
+        assert!(caps.tun_ready);
     }
 }

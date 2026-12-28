@@ -1,13 +1,16 @@
-use crate::database::DataPaths;
+use crate::database::runtime_state_repo::{
+    clear_core_fingerprint, load_core_fingerprint, save_core_fingerprint, CoreFingerprintCache,
+};
+use crate::database::{DataPaths, Database};
 use crate::utils::error::{AppError, AppResult};
-use reqwest::Client;
+use reqwest::{Client, Proxy};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[cfg(target_os = "windows")]
@@ -32,6 +35,7 @@ const MAX_CORE_DOWNLOAD_BYTES: usize = 80 * 1024 * 1024; // 80 MB guard
 #[serde(rename_all = "camelCase")]
 pub struct CoreInstallInfo {
     pub installed: bool,
+    pub integrity_verified: bool,
     pub version: Option<String>,
     pub raw_version_output: Option<String>,
     pub exe_path: String,
@@ -49,19 +53,90 @@ pub fn is_supported_architecture() -> bool {
     cfg!(all(target_os = "windows", target_arch = "x86_64"))
 }
 
-pub fn inspect_installed_core(paths: &DataPaths) -> CoreInstallInfo {
-    let exe_path = paths.core_exe_path();
-    let arch_supported = is_supported_architecture();
-    let manual_install_hint = format!(
+fn read_file_stat(path: &Path) -> Option<(u64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let size = meta.len();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some((size, modified_ms))
+}
+
+fn manual_hint() -> String {
+    format!(
         "如当前网络无法自动下载，请从官方发布页 ({OFFICIAL_SOURCE_URL}) 下载 {RECOMMENDED_ASSET_NAME}，然后在设置页点击「手动导入内核」选择该 .zip 或解压后的 .exe 文件。"
-    );
+    )
+}
+
+/// Fast non-blocking startup check using the SQLite-persisted file fingerprint (size + mtime + SHA-256).
+/// Returns in <1ms when the verified binary is unchanged; marks `integrity_verified = false`
+/// whenever the file changed or has not yet been hashed so background/pre-connect verification runs.
+pub fn inspect_installed_core_fast(db: &Database, paths: &DataPaths) -> (CoreInstallInfo, bool) {
+    let exe_path = paths.core_exe_path();
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let arch_supported = is_supported_architecture();
 
     if !exe_path.exists() {
-        return CoreInstallInfo {
-            installed: false,
+        return (
+            CoreInstallInfo {
+                installed: false,
+                integrity_verified: false,
+                version: None,
+                raw_version_output: None,
+                exe_path: exe_str,
+                sha256: None,
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                arch_supported,
+                recommended_version: RECOMMENDED_CORE_VERSION,
+                official_asset_name: RECOMMENDED_ASSET_NAME,
+                official_source_url: OFFICIAL_SOURCE_URL,
+                manual_install_hint: manual_hint(),
+            },
+            false,
+        );
+    }
+
+    if let (Some((file_size, modified_ms)), Ok(Some(cache))) =
+        (read_file_stat(&exe_path), load_core_fingerprint(db))
+    {
+        if cache.exe_path == exe_str
+            && cache.file_size == file_size
+            && cache.modified_ms == modified_ms
+            && !cache.sha256.is_empty()
+        {
+            return (
+                CoreInstallInfo {
+                    installed: true,
+                    integrity_verified: true,
+                    version: Some(cache.version),
+                    raw_version_output: Some(cache.raw_version_output),
+                    exe_path: exe_str,
+                    sha256: Some(cache.sha256),
+                    os: std::env::consts::OS,
+                    arch: std::env::consts::ARCH,
+                    arch_supported,
+                    recommended_version: RECOMMENDED_CORE_VERSION,
+                    official_asset_name: RECOMMENDED_ASSET_NAME,
+                    official_source_url: OFFICIAL_SOURCE_URL,
+                    manual_install_hint: manual_hint(),
+                },
+                false,
+            );
+        }
+    }
+
+    // Binary exists but fingerprint is absent or file changed -> caller must trigger async verification
+    (
+        CoreInstallInfo {
+            installed: true,
+            integrity_verified: false,
             version: None,
             raw_version_output: None,
-            exe_path: exe_path.to_string_lossy().to_string(),
+            exe_path: exe_str,
             sha256: None,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -69,35 +144,69 @@ pub fn inspect_installed_core(paths: &DataPaths) -> CoreInstallInfo {
             recommended_version: RECOMMENDED_CORE_VERSION,
             official_asset_name: RECOMMENDED_ASSET_NAME,
             official_source_url: OFFICIAL_SOURCE_URL,
-            manual_install_hint,
-        };
+            manual_install_hint: manual_hint(),
+        },
+        true,
+    )
+}
+
+/// Performs full integrity verification (`mihomo -v` + SHA-256 hash) when cache is missing or
+/// file stat changed, and persists the verified fingerprint into SQLite for fast subsequent boots.
+pub fn verify_and_cache_core(db: &Database, paths: &DataPaths) -> AppResult<CoreInstallInfo> {
+    let (fast_info, needs_reverify) = inspect_installed_core_fast(db, paths);
+    if !fast_info.installed {
+        return Ok(fast_info);
+    }
+    if !needs_reverify && fast_info.integrity_verified {
+        return Ok(fast_info);
     }
 
-    let raw_version_output = probe_core_version(&exe_path).ok();
-    let parsed_version = raw_version_output
-        .as_deref()
-        .and_then(extract_version_token);
-    let sha256 = compute_file_sha256(&exe_path).ok();
+    let exe_path = paths.core_exe_path();
+    let raw_version = probe_core_version(&exe_path)?;
+    let parsed_version = extract_version_token(&raw_version).ok_or_else(|| {
+        AppError::with_detail(
+            "CORE_INVALID_BINARY",
+            "代理内核文件校验失败：无法识别版本号",
+            raw_version.clone(),
+        )
+    })?;
+    let sha256 = compute_file_sha256(&exe_path)?;
+    let (file_size, modified_ms) = read_file_stat(&exe_path).unwrap_or((0, 0));
+    let exe_str = exe_path.to_string_lossy().to_string();
 
-    CoreInstallInfo {
-        installed: parsed_version.is_some(),
-        version: parsed_version,
-        raw_version_output,
-        exe_path: exe_path.to_string_lossy().to_string(),
-        sha256,
+    let cache = CoreFingerprintCache {
+        exe_path: exe_str.clone(),
+        file_size,
+        modified_ms,
+        sha256: sha256.clone(),
+        version: parsed_version.clone(),
+        raw_version_output: raw_version.clone(),
+    };
+    let _ = save_core_fingerprint(db, &cache);
+
+    Ok(CoreInstallInfo {
+        installed: true,
+        integrity_verified: true,
+        version: Some(parsed_version),
+        raw_version_output: Some(raw_version),
+        exe_path: exe_str,
+        sha256: Some(sha256),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        arch_supported,
+        arch_supported: is_supported_architecture(),
         recommended_version: RECOMMENDED_CORE_VERSION,
         official_asset_name: RECOMMENDED_ASSET_NAME,
         official_source_url: OFFICIAL_SOURCE_URL,
-        manual_install_hint,
-    }
+        manual_install_hint: manual_hint(),
+    })
 }
 
-/// Downloads the official Mihomo Windows amd64 release, verifies its official SHA-256 digest,
-/// extracts it atomically into Vectra's `core/` directory, and validates `mihomo -v`.
-pub async fn download_and_install_official(paths: &DataPaths) -> AppResult<CoreInstallInfo> {
+/// Downloads the official Mihomo Windows amd64 release (respecting active Windows system proxy),
+/// verifies its official SHA-256 digest, installs it atomically, and caches its verified fingerprint.
+pub async fn download_and_install_official(
+    db: &Database,
+    paths: &DataPaths,
+) -> AppResult<CoreInstallInfo> {
     if !is_supported_architecture() {
         return Err(AppError::new(
             "CORE_UNSUPPORTED_ARCH",
@@ -109,16 +218,23 @@ pub async fn download_and_install_official(paths: &DataPaths) -> AppResult<CoreI
         ));
     }
 
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .use_rustls_tls()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(180))
-        .user_agent("Vectra/0.1")
-        .build()
-        .map_err(|e| {
-            AppError::with_detail("HTTP_CLIENT_INIT_FAILED", "初始化内核下载客户端失败", e.to_string())
-        })?;
+        .user_agent("Vectra/0.1");
+
+    #[cfg(target_os = "windows")]
+    if let Some(sys_proxy) = crate::platform::windows::sysproxy::active_windows_http_proxy_url() {
+        if let Ok(p) = Proxy::all(&sys_proxy) {
+            builder = builder.proxy(p);
+        }
+    }
+
+    let client = builder.build().map_err(|e| {
+        AppError::with_detail("HTTP_CLIENT_INIT_FAILED", "初始化内核下载客户端失败", e.to_string())
+    })?;
 
     let mut resp = client
         .get(OFFICIAL_DOWNLOAD_URL)
@@ -169,15 +285,18 @@ pub async fn download_and_install_official(paths: &DataPaths) -> AppResult<CoreI
         AppError::with_detail("CORE_WRITE_FAILED", "保存内核临时安装包失败", e.to_string())
     })?;
 
-    let install_result = install_from_local_file(paths, &tmp_zip);
+    let install_result = install_from_local_file(db, paths, &tmp_zip);
     let _ = fs::remove_file(&tmp_zip);
     install_result
 }
 
-/// Offline / manual installation interface: accepts either an official `.zip` archive
-/// or an extracted `.exe` binary, verifies it is a valid Mihomo core via `-v`, and installs
-/// it into Vectra's private `core/` directory without touching user configs.
-pub fn install_from_local_file(paths: &DataPaths, src_path: &Path) -> AppResult<CoreInstallInfo> {
+/// Offline / manual installation interface: accepts either `.zip` or `.exe`, validates `-v`
+/// and computes SHA-256, then persists the verified fingerprint cache.
+pub fn install_from_local_file(
+    db: &Database,
+    paths: &DataPaths,
+    src_path: &Path,
+) -> AppResult<CoreInstallInfo> {
     if !src_path.exists() || !src_path.is_file() {
         return Err(AppError::new("CORE_FILE_NOT_FOUND", "所选内核文件不存在"));
     }
@@ -205,8 +324,7 @@ pub fn install_from_local_file(paths: &DataPaths, src_path: &Path) -> AppResult<
         ));
     }
 
-    // Validate binary actually executes `-v` and identifies as Mihomo
-    let version_out = match probe_core_version(&staging_exe) {
+    let _version_out = match probe_core_version(&staging_exe) {
         Ok(out) if out.to_ascii_lowercase().contains("mihomo") => out,
         Ok(out) => {
             let _ = fs::remove_file(&staging_exe);
@@ -239,11 +357,9 @@ pub fn install_from_local_file(paths: &DataPaths, src_path: &Path) -> AppResult<
         AppError::with_detail("CORE_INSTALL_FAILED", "落位内核文件失败", e.to_string())
     })?;
 
-    let mut info = inspect_installed_core(paths);
-    if info.raw_version_output.is_none() {
-        info.raw_version_output = Some(version_out);
-    }
-    Ok(info)
+    // Clear old cache and run fresh SHA-256 verification & cache write
+    let _ = clear_core_fingerprint(db);
+    verify_and_cache_core(db, paths)
 }
 
 fn extract_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> AppResult<()> {

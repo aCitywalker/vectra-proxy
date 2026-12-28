@@ -142,25 +142,33 @@ const themeLabel = computed(() => {
 
     <!-- Right Content Area -->
     <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-      <!-- Subtle Phase 3 local-proxy scope hint (Phase 4 adds Windows system proxy takeover) -->
+      <!-- Gentle takeover prompt when core is running but neither OS Proxy nor TUN is active -->
       <div
-        v-if="!store.systemProxyActive && store.status === 'Connected'"
+        v-if="store.status === 'Connected' && !store.systemProxyActive && !store.tunActive"
         class="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-1.5 text-[12px] text-[var(--text-muted)]"
       >
         <div class="flex items-center gap-2">
           <span
-            class="inline-flex items-center rounded bg-[var(--status-connected-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--status-connected)]"
+            class="inline-flex items-center rounded bg-[var(--status-connecting-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--status-connecting)]"
           >
-            本地代理就绪
+            仅本地代理就绪
           </span>
           <span>
-            HTTP / SOCKS5 混合监听已开启于
+            内核已监听
             <strong class="font-mono text-[var(--text-primary)]">
               127.0.0.1:{{ store.activeMixedPort ?? store.settings.mixedPort }}
             </strong>
-            （Windows 系统代理自动接管将在 Phase 4 实现）。
+            ，浏览器尚未自动走代理。
           </span>
         </div>
+        <button
+          type="button"
+          :disabled="store.togglingSysProxy"
+          class="cursor-pointer rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+          @click="store.toggleSystemProxy(true)"
+        >
+          一键开启 Windows 系统代理
+        </button>
       </div>
 
       <main class="flex-1 overflow-y-auto px-7 py-6">

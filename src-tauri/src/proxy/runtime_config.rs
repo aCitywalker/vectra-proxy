@@ -34,6 +34,7 @@ impl RuntimeConfigBuilder {
         inputs: &ActiveRuntimeInputs,
         controller_port: u16,
         api_secret: &str,
+        enable_tun: bool,
     ) -> AppResult<BuiltRuntimeConfig> {
         let raw_content = fs::read_to_string(&inputs.raw_yaml_path).map_err(|e| {
             AppError::with_detail(
@@ -114,15 +115,55 @@ impl RuntimeConfigBuilder {
         );
         set_key(root, "secret", Value::String(api_secret.to_string()));
 
-        // Phase 3 explicitly keeps TUN disabled in runtime config (Phase 4 handles TUN & Wintun)
-        if let Some(tun_val) = root.get_mut(Value::String("tun".into())) {
+        // Handle TUN & DNS configuration cleanly based on verified `enable_tun` flag
+        if enable_tun {
+            // Ensure DNS is enabled (required for Mihomo TUN fake-ip hijacking) without discarding user DNS servers
+            let dns_entry = root
+                .entry(Value::String("dns".into()))
+                .or_insert_with(|| Value::Mapping(Mapping::new()));
+            if let Some(dns_map) = dns_entry.as_mapping_mut() {
+                set_key(dns_map, "enable", Value::Bool(true));
+                if !dns_map.contains_key(Value::String("enhanced-mode".into())) {
+                    set_key(dns_map, "enhanced-mode", Value::String("fake-ip".into()));
+                }
+                if !dns_map.contains_key(Value::String("fake-ip-range".into())) {
+                    set_key(dns_map, "fake-ip-range", Value::String("198.18.0.1/16".into()));
+                }
+                if !dns_map.contains_key(Value::String("nameserver".into())) {
+                    set_key(
+                        dns_map,
+                        "nameserver",
+                        Value::Sequence(vec![
+                            Value::String("223.5.5.5".into()),
+                            Value::String("119.29.29.29".into()),
+                        ]),
+                    );
+                }
+            }
+
+            let mut tun_map = Mapping::new();
+            set_key(&mut tun_map, "enable", Value::Bool(true));
+            set_key(&mut tun_map, "device", Value::String("Vectra".into()));
+            set_key(&mut tun_map, "stack", Value::String("mixed".into()));
+            set_key(&mut tun_map, "auto-route", Value::Bool(true));
+            set_key(&mut tun_map, "auto-detect-interface", Value::Bool(true));
+            set_key(
+                &mut tun_map,
+                "dns-hijack",
+                Value::Sequence(vec![
+                    Value::String("any:53".into()),
+                    Value::String("tcp://any:53".into()),
+                ]),
+            );
+            set_key(root, "tun", Value::Mapping(tun_map));
+        } else if let Some(tun_val) = root.get_mut(Value::String("tun".into())) {
             if let Some(tun_map) = tun_val.as_mapping_mut() {
                 if tun_map
                     .get(Value::String("enable".into()))
                     .and_then(Value::as_bool)
                     == Some(true)
                 {
-                    notices.push("当前阶段暂未开启 TUN 模式，运行副本已将 tun.enable 设为 false".to_string());
+                    notices.push("TUN 模式未开启，运行副本已将 tun.enable 设为 false".to_string());
                 }
                 set_key(tun_map, "enable", Value::Bool(false));
             }

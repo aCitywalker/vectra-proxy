@@ -462,9 +462,7 @@ impl ConfigManager {
         settings_repo::load_settings(&self.db)
     }
 
-    pub fn update_settings(&self, mut settings: AppSettings) -> AppResult<AppSettings> {
-        // Phase 2 safety guard: never persist TUN enabled before Phase 4 verification
-        settings.tun_mode = false;
+    pub fn update_settings(&self, settings: AppSettings) -> AppResult<AppSettings> {
         settings_repo::save_settings(&self.db, &settings)?;
         let _ = logs_repo::append_log(&self.db, "info", "app", "已保存用户设置到本地数据库");
         Ok(settings)
@@ -499,7 +497,7 @@ impl ConfigManager {
         let raw = fs::read_to_string(src_path).map_err(|e| {
             AppError::with_detail("IMPORT_READ_FAILED", "无法读取导入配置文件", e.to_string())
         })?;
-        let mut bundle: SettingsExportBundle = serde_json::from_str(&raw).map_err(|e| {
+        let bundle: SettingsExportBundle = serde_json::from_str(&raw).map_err(|e| {
             AppError::with_detail(
                 "IMPORT_FORMAT_INVALID",
                 "导入文件不是有效的 Vectra 设置备份（原设置未受影响）",
@@ -512,7 +510,6 @@ impl ConfigManager {
                 "不支持的配置备份版本或格式",
             ));
         }
-        bundle.settings.tun_mode = false;
         bundle
             .settings
             .validate()

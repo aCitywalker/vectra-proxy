@@ -15,14 +15,17 @@ import type {
   PlatformCapabilities,
   ProfileItem,
   ProfileNodesPreview,
+  RestoreProxyResponse,
   RuleEntry,
+  SystemProxyStatus,
   TrafficEventPayload,
+  TunEnvironmentInfo,
 } from '@/types'
 
 const FALLBACK_META: AppMeta = {
   name: 'Vectra',
   version: '0.1.0',
-  phase: 'Phase 3 · 代理内核就绪',
+  phase: 'Phase 4 · Windows 系统集成',
   dataMode: 'live',
   os: 'windows',
   arch: 'x86_64',
@@ -35,7 +38,7 @@ const FALLBACK_CAPABILITIES: PlatformCapabilities = {
   supportsTray: true,
   supportsAutostart: true,
   supportsTun: true,
-  tunReady: false,
+  tunReady: true,
 }
 
 export function isTauriRuntime(): boolean {
@@ -68,7 +71,7 @@ export async function fetchPlatformCapabilities(): Promise<PlatformCapabilities>
   return invoke<PlatformCapabilities>('get_platform_capabilities')
 }
 
-// --- Profiles (SQLite + DPAPI + HTTPS Downloader) ---
+// --- Profiles ---
 
 export async function apiListProfiles(): Promise<ProfileItem[]> {
   return invoke<ProfileItem[]>('list_profiles')
@@ -168,7 +171,7 @@ export async function apiClearOperationLogs(): Promise<void> {
   return invoke<void>('clear_operation_logs')
 }
 
-// --- Phase 3: Mihomo Core Lifecycle & Live API ---
+// --- Core Lifecycle & Live API ---
 
 export async function apiGetCoreInstallInfo(): Promise<CoreInstallInfo> {
   return invoke<CoreInstallInfo>('get_core_install_info')
@@ -254,6 +257,44 @@ export async function apiGetCoreLogs(): Promise<LogEntry[]> {
 
 export async function apiClearCoreLogs(): Promise<void> {
   return invoke<void>('clear_core_logs')
+}
+
+// --- Phase 4: Windows System Proxy, Autostart & TUN ---
+
+export async function apiGetSystemProxyStatus(): Promise<SystemProxyStatus> {
+  return invoke<SystemProxyStatus>('get_system_proxy_status')
+}
+
+export async function apiSetSystemProxyEnabled(enabled: boolean): Promise<SystemProxyStatus> {
+  return invoke<SystemProxyStatus>('set_system_proxy_enabled', { enabled })
+}
+
+export async function apiRestoreSystemProxyManual(): Promise<RestoreProxyResponse> {
+  return invoke<RestoreProxyResponse>('restore_system_proxy_manual')
+}
+
+export async function apiGetAutostartEnabled(): Promise<boolean> {
+  return invoke<boolean>('get_autostart_enabled')
+}
+
+export async function apiSetAutostartEnabled(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('set_autostart_enabled', { enabled })
+}
+
+export async function apiGetTunEnvironment(): Promise<TunEnvironmentInfo> {
+  return invoke<TunEnvironmentInfo>('get_tun_environment')
+}
+
+export async function apiInstallWintunDriver(): Promise<TunEnvironmentInfo> {
+  return invoke<TunEnvironmentInfo>('install_wintun_driver')
+}
+
+export async function apiSetTunModeEnabled(enabled: boolean): Promise<ConnectionStateSnapshot> {
+  return invoke<ConnectionStateSnapshot>('set_tun_mode_enabled', { enabled })
+}
+
+export async function apiRelaunchAsAdmin(): Promise<void> {
+  return invoke<void>('relaunch_as_admin')
 }
 
 // --- Tauri Realtime Event Subscriptions ---

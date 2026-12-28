@@ -10,12 +10,15 @@ Vectra integrates or distributes certain independent third-party components unde
 
 ### Mihomo (MetaCubeX)
 - **Role**: Independent external proxy engine process communicating with Vectra exclusively over local loopback HTTP/WebSocket APIs.
-- **License**: GNU General Public License v3.0 (GPL-3.0)
-- **Upstream Repository & Source Code**: https://github.com/MetaCubeX/mihomo
+- **License**: GNU General Public License v3.0 (GPL-3.0) — full license text bundled at `licenses/GPL-3.0.txt`.
+- **Pinned Official Release**: `v1.19.36` (`mihomo-windows-amd64-compatible-v1.19.36.zip`)
+- **Official Zip SHA-256**: `db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609`
+- **Extracted Binary SHA-256**: `b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b`
+- **Upstream Repository & Corresponding Source Code**: https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36
 - **Distribution Notice**:
-  - Vectra distributes only unmodified official upstream releases of the binary (planned integration in Phase 3; exact version and SHA-256 checksum will be recorded here and in release artifacts upon bundling).
-  - Full GPL-3.0 license text will be bundled alongside any distributed binary (`licenses/GPL-3.0.txt`).
-  - Users are free to obtain the exact corresponding source code from the upstream repository tag matching the distributed version, and Vectra imposes no technical restriction preventing users from replacing the external core binary.
+  - Vectra uses only unmodified official upstream releases of the binary stored inside Vectra's private user data directory (`%APPDATA%\app.vectra.proxy\core\mihomo.exe`).
+  - Full GPL-3.0 license text is included in `licenses/GPL-3.0.txt`.
+  - Users can obtain the exact corresponding source code from the upstream release tag above, and Vectra imposes no technical restriction preventing users from replacing the external core binary.
 - **Naming Notice**: Vectra is an independent project and is not affiliated with or endorsed by MetaCubeX. In accordance with upstream downstream naming guidelines, Vectra's brand, repository (`vectra-proxy`), and product identifiers do not contain the upstream core's name.
 
 ---

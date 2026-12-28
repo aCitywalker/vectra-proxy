@@ -18,8 +18,8 @@ pub fn get_app_meta() -> AppMeta {
     AppMeta {
         name: "Vectra",
         version: env!("CARGO_PKG_VERSION"),
-        phase: "Phase 2 · 订阅与配置持久化",
-        data_mode: "phase2",
+        phase: "Phase 3 · 代理内核就绪",
+        data_mode: "live",
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         license: "MIT",
@@ -36,11 +36,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_meta_reports_vectra_mit_and_phase2_mode() {
+    fn app_meta_reports_vectra_mit_and_live_mode() {
         let meta = get_app_meta();
         assert_eq!(meta.name, "Vectra");
         assert_eq!(meta.license, "MIT");
-        assert_eq!(meta.data_mode, "phase2");
+        assert_eq!(meta.data_mode, "live");
         assert!(!meta.name.to_lowercase().contains("mihomo"));
     }
 

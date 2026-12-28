@@ -49,11 +49,11 @@ async function onPortBlur() {
 }
 
 function handleCoreRestart() {
-  store.pushToast('代理内核将在 Phase 3 接入 Mihomo 后支持重启', 'info')
+  void store.restartCore()
 }
 
 function handleConfigCheck() {
-  store.pushToast('本地订阅配置已在导入/更新时自动完成 Clash YAML 格式校验；内核预检将于 Phase 3 接入', 'info')
+  void store.checkActiveConfig()
 }
 </script>
 
@@ -253,19 +253,63 @@ function handleConfigCheck() {
       </div>
 
       <div class="divide-y divide-[var(--border-subtle)]">
-        <div class="flex items-center justify-between px-5 py-3.5">
-          <div>
-            <div class="text-sm text-[var(--text-primary)]">代理内核版本</div>
-            <div class="text-xs text-[var(--text-muted)]">{{ store.settings.coreVersion }}</div>
+        <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+          <div class="min-w-0 flex-1">
+            <div class="text-sm text-[var(--text-primary)]">代理内核版本（Mihomo 独立进程）</div>
+            <div class="mt-0.5 text-xs text-[var(--text-muted)]">{{ store.settings.coreVersion }}</div>
+            <div
+              v-if="store.coreInstallInfo?.exePath"
+              class="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
+            >
+              路径：{{ store.coreInstallInfo.exePath }}
+            </div>
+            <div
+              v-if="store.coreInstallInfo && !store.coreInstallInfo.installed"
+              class="mt-1 text-[11px] text-[var(--status-connecting)]"
+            >
+              {{ store.coreInstallInfo.manualInstallHint }}
+            </div>
           </div>
-          <span class="rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
-            {{ store.coreRunning ? '运行中' : '未启动' }}
+          <span
+            class="rounded-full px-2.5 py-1 text-xs"
+            :class="
+              store.coreRunning
+                ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+            "
+          >
+            {{ store.coreRunning ? `运行中 (PID ${store.corePid})` : '未启动' }}
           </span>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
-          <div class="text-xs text-[var(--text-muted)]">内核维护与诊断操作</div>
+          <div class="text-xs text-[var(--text-muted)]">内核安装、校验与维护</div>
           <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :disabled="store.installingCore || store.coreRunning"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+              @click="store.installOfficialCore"
+            >
+              <Loader2 v-if="store.installingCore" class="h-3.5 w-3.5 animate-spin" />
+              <Download v-else class="h-3.5 w-3.5" />
+              {{
+                store.installingCore
+                  ? '安装校验中…'
+                  : store.coreInstallInfo?.installed
+                    ? '重新校验/更新内核'
+                    : '下载安装官方内核'
+              }}
+            </button>
+            <button
+              type="button"
+              :disabled="store.installingCore || store.coreRunning"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+              @click="store.installLocalCoreWithDialog"
+            >
+              <Upload class="h-3.5 w-3.5" />
+              手动导入内核
+            </button>
             <button
               type="button"
               class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -280,11 +324,12 @@ function handleConfigCheck() {
               @click="handleConfigCheck"
             >
               <CheckCircle2 class="h-3.5 w-3.5" />
-              检查配置
+              检查配置 (-t)
             </button>
             <button
               type="button"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              :disabled="!store.coreRunning"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
               @click="handleCoreRestart"
             >
               <RefreshCw class="h-3.5 w-3.5" />

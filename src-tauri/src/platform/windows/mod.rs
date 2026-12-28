@@ -1,4 +1,5 @@
 pub mod dpapi;
+pub mod process_guard;
 
 use super::PlatformCapabilities;
 

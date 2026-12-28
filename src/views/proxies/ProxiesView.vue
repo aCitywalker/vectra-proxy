@@ -59,18 +59,24 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">节点管理</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          点击节点即可切换，点击右侧延迟可单独测速（Phase 3 接入真实内核测速）
+          {{
+            store.status === 'Connected'
+              ? '已连接 Mihomo 实时节点列表，点击即可切换并持久化；点击右侧延迟可真实测速'
+              : '当前展示已解析的配置节点；在「首页」启动代理内核后即可实时切换与测速'
+          }}
         </p>
       </div>
 
       <button
         v-if="currentGroup"
         type="button"
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+        :disabled="store.testingGroup || store.status !== 'Connected'"
+        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         @click="store.testGroupDelays(currentGroup.name)"
       >
-        <Zap class="h-3.5 w-3.5" />
-        测试当前组延迟
+        <Loader2 v-if="store.testingGroup" class="h-3.5 w-3.5 animate-spin" />
+        <Zap v-else class="h-3.5 w-3.5" />
+        {{ store.testingGroup ? '正在测速…' : '测试当前组延迟' }}
       </button>
     </div>
 

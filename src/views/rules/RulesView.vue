@@ -42,7 +42,7 @@ const filteredRules = computed(() => {
   if (!q) return store.rules
   return store.rules.filter(
     (r) =>
-      r.type.toLowerCase().includes(q) ||
+      r.ruleType.toLowerCase().includes(q) ||
       r.payload.toLowerCase().includes(q) ||
       r.target.toLowerCase().includes(q),
   )
@@ -114,14 +114,24 @@ const filteredRules = computed(() => {
         </div>
       </div>
 
-      <div class="divide-y divide-[var(--border-subtle)]">
+      <div
+        v-if="filteredRules.length === 0"
+        class="px-5 py-10 text-center text-xs text-[var(--text-muted)]"
+      >
+        {{
+          store.status === 'Connected'
+            ? '未找到匹配的规则条目'
+            : '启动代理连接后，此处将展示 Mihomo 内核当前生效的分流规则摘要。'
+        }}
+      </div>
+      <div v-else class="divide-y divide-[var(--border-subtle)]">
         <div
           v-for="rule in filteredRules"
           :key="rule.id"
           class="grid grid-cols-12 items-center gap-2 px-5 py-2.5 text-xs"
         >
           <span class="col-span-3 font-mono text-[11px] text-[var(--text-muted)]">
-            {{ rule.type }}
+            {{ rule.ruleType }}
           </span>
           <span class="col-span-6 truncate font-mono text-[var(--text-primary)]">
             {{ rule.payload }}

@@ -3,27 +3,30 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useVectraStore } from '../useVectraStore'
 import { extractErrorMessage } from '@/services/vectraService'
 
-describe('useVectraStore (Phase 2 real backend integration)', () => {
+describe('useVectraStore (Phase 3 live core integration)', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
   })
 
-  it('starts cleanly without injecting fake mock subscriptions', () => {
+  it('initializes in live mode without any fake mock profiles or fake traffic', () => {
     const store = useVectraStore()
-    expect(store.appMeta.dataMode).toBe('phase2')
-    expect(store.coreReady).toBe(false)
+    expect(store.appMeta.dataMode).toBe('live')
     expect(store.profiles).toEqual([])
     expect(store.status).toBe('Disconnected')
+    expect(store.traffic.upSpeed).toBe(0)
+    expect(store.traffic.downSpeed).toBe(0)
+    expect(store.traffic.sessionDown).toBe(0)
+    expect(store.traffic.historyDown).toBe(0)
   })
 
-  it('updates proxy mode preference and active node summary', async () => {
+  it('updates proxy mode preference and reflects direct mode label', async () => {
     const store = useVectraStore()
     await store.setProxyMode('global')
     expect(store.proxyMode).toBe('global')
     expect(store.settings.proxyMode).toBe('global')
 
     await store.setProxyMode('direct')
-    expect(store.activeNodeName).toBe('直连（不经过代理）')
+    expect(store.activeNodeName).toBe('直连（Direct）')
   })
 
   it('prevents enabling TUN before Phase 4 verification', () => {
@@ -35,8 +38,8 @@ describe('useVectraStore (Phase 2 real backend integration)', () => {
 
   it('extracts friendly Chinese error messages from Rust AppError payloads', () => {
     expect(
-      extractErrorMessage({ code: 'SUBSCRIPTION_TIMEOUT', message: '下载订阅超时' }),
-    ).toBe('下载订阅超时')
+      extractErrorMessage({ code: 'PORT_IN_USE', message: '本地代理端口 7897 已被其他程序占用' }),
+    ).toBe('本地代理端口 7897 已被其他程序占用')
     expect(extractErrorMessage(null, '默认错误')).toBe('默认错误')
   })
 })

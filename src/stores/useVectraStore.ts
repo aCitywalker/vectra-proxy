@@ -4,7 +4,10 @@ import type {
   ActiveConnection,
   AppMeta,
   AppSettings,
+  ConnectionStateSnapshot,
   ConnectionStatus,
+  CoreInstallInfo,
+  DelayTestResult,
   LogEntry,
   PersistedSettings,
   PlatformCapabilities,
@@ -13,27 +16,47 @@ import type {
   ProxyMode,
   RuleEntry,
   ThemePreference,
+  TrafficEventPayload,
   TrafficSnapshot,
 } from '@/types'
-import { MOCK_RULES } from '@/mocks/prototypeData'
 import {
   apiAddRemoteProfile,
+  apiCheckActiveConfig,
+  apiClearCoreLogs,
   apiClearOperationLogs,
+  apiCloseAllLiveConnections,
+  apiCloseLiveConnection,
+  apiConnectProxy,
   apiDeleteProfile,
+  apiDisconnectProxy,
   apiEditProfile,
   apiExportSettingsFile,
+  apiGetConnectionState,
+  apiGetCoreInstallInfo,
+  apiGetCoreLogs,
   apiGetDataDir,
+  apiGetLiveConnections,
+  apiGetLiveProxyGroups,
+  apiGetLiveRules,
   apiGetProfileNodesPreview,
   apiGetProxySelections,
   apiGetSettings,
+  apiGetTrafficSnapshot,
   apiImportLocalProfile,
   apiImportSettingsFile,
+  apiInstallLocalCore,
+  apiInstallOfficialCore,
   apiListOperationLogs,
   apiListProfiles,
   apiOpenDataDir,
   apiResetSettings,
+  apiRestartProxy,
   apiSaveProxySelection,
+  apiSelectLiveProxy,
   apiSetActiveProfile,
+  apiSetLiveProxyMode,
+  apiTestLiveGroupDelays,
+  apiTestLiveNodeDelay,
   apiUpdateAllProfiles,
   apiUpdateProfile,
   apiUpdateSettings,
@@ -41,8 +64,12 @@ import {
   fetchAppMeta,
   fetchPlatformCapabilities,
   isTauriRuntime,
+  onCoreLog,
+  onStateChanged,
+  onTrafficTick,
   pickExportSettingsPath,
   pickImportSettingsFile,
+  pickLocalCoreFile,
   pickLocalYamlFile,
 } from '@/services/vectraService'
 
@@ -68,13 +95,6 @@ const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   logLevel: 'info',
 }
 
-function nowClock(): string {
-  const d = new Date()
-  return [d.getHours(), d.getMinutes(), d.getSeconds()]
-    .map((n) => String(n).padStart(2, '0'))
-    .join(':')
-}
-
 function toPersistedSettings(s: AppSettings): PersistedSettings {
   return {
     autostart: s.autostart,
@@ -97,8 +117,8 @@ export const useVectraStore = defineStore('vectra', () => {
   const appMeta = ref<AppMeta>({
     name: 'Vectra',
     version: '0.1.0',
-    phase: 'Phase 2 · 订阅与配置持久化',
-    dataMode: 'phase2',
+    phase: 'Phase 3 · 代理内核就绪',
+    dataMode: 'live',
     os: 'windows',
     arch: 'x86_64',
     license: 'MIT',
@@ -113,9 +133,9 @@ export const useVectraStore = defineStore('vectra', () => {
     tunReady: false,
   })
 
-  // Phase 2: Profiles & Settings are REAL SQLite; Proxy Core starts in Phase 3
-  const isMockMode = computed(() => appMeta.value.dataMode !== 'live')
-  const coreReady = computed(() => appMeta.value.dataMode === 'live')
+  const coreInstallInfo = ref<CoreInstallInfo | null>(null)
+  const installingCore = ref(false)
+  const testingGroup = ref(false)
 
   // Loading indicators for async Rust operations
   const loadingProfiles = ref(false)
@@ -125,40 +145,53 @@ export const useVectraStore = defineStore('vectra', () => {
   const savingSettings = ref(false)
   const settingsBusy = ref(false)
 
-  // Connection state (Proxy Core integration lands in Phase 3)
+  // Real connection state driven exclusively by Rust ProxyCore
   const status = ref<ConnectionStatus>('Disconnected')
   const coreRunning = ref(false)
-  const systemProxyActive = ref(false)
+  const corePid = ref<number | null>(null)
+  const activeMixedPort = ref<number | null>(null)
+  const runningProfileId = ref<string | null>(null)
+  const systemProxyActive = ref(false) // Windows system proxy integration lands in Phase 4
   const proxyMode = ref<ProxyMode>('rule')
+  const connectedSince = ref<number | null>(null)
   const durationSeconds = ref(0)
   const lastError = ref<string | null>(null)
+  const liveActiveNode = ref<string | null>(null)
 
+  // Real traffic state (distinguishing current session vs historical cumulative)
   const traffic = ref<TrafficSnapshot>({
     upSpeed: 0,
     downSpeed: 0,
-    totalUp: 0,
-    totalDown: 0,
-    historyDown: Array(24).fill(0),
-    historyUp: Array(24).fill(0),
+    sessionUp: 0,
+    sessionDown: 0,
+    historyUp: 0,
+    historyDown: 0,
+    wsConnected: false,
+    historyDownCurve: Array(24).fill(0),
+    historyUpCurve: Array(24).fill(0),
   })
 
-  // Real persisted state loaded from Rust SQLite backend
+  // Real persisted & live backend state
   const profiles = ref<ProfileItem[]>([])
   const proxyGroups = ref<ProxyGroup[]>([])
   const activeGroupName = ref<string>('')
-  const rules = ref<RuleEntry[]>(structuredClone(MOCK_RULES))
+  const rules = ref<RuleEntry[]>([])
   const connections = ref<ActiveConnection[]>([])
+  const connectionsTotalDown = ref(0)
+  const connectionsTotalUp = ref(0)
   const logs = ref<LogEntry[]>([])
   const settings = ref<AppSettings>({
     ...DEFAULT_PERSISTED_SETTINGS,
     dataDir: '%APPDATA%\\app.vectra.proxy',
-    coreVersion: '待接入（Phase 3 集成 Mihomo）',
+    coreVersion: '检测中…',
   })
 
   // UI chrome state
   const logDrawerOpen = ref(false)
   const toasts = ref<ToastItem[]>([])
   let toastSeq = 1
+  let durationTimer: ReturnType<typeof setInterval> | null = null
+  let listenersAttached = false
   let mediaQuery: MediaQueryList | null = null
 
   const activeProfile = computed(
@@ -168,9 +201,10 @@ export const useVectraStore = defineStore('vectra', () => {
   const primaryGroup = computed(() => proxyGroups.value[0] ?? null)
 
   const activeNodeName = computed(() => {
-    if (proxyMode.value === 'direct') return '直连（不经过代理）'
+    if (proxyMode.value === 'direct') return '直连（Direct）'
+    if (status.value === 'Connected' && liveActiveNode.value) return liveActiveNode.value
     if (primaryGroup.value?.selected) return primaryGroup.value.selected
-    if (activeProfile.value) return `${activeProfile.value.name}（待 Phase 3 启动内核）`
+    if (activeProfile.value) return `${activeProfile.value.name}（未连接）`
     return '尚未添加订阅配置'
   })
 
@@ -180,20 +214,6 @@ export const useVectraStore = defineStore('vectra', () => {
     globalThis.setTimeout(() => {
       toasts.value = toasts.value.filter((t) => t.id !== id)
     }, 3600)
-  }
-
-  function appendLocalLog(
-    message: string,
-    level: LogEntry['level'] = 'info',
-    source: 'app' | 'core' = 'app',
-  ) {
-    logs.value.push({
-      id: `local-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-      timestamp: nowClock(),
-      level,
-      source,
-      message,
-    })
   }
 
   function applyThemeDom(preference: ThemePreference) {
@@ -206,19 +226,79 @@ export const useVectraStore = defineStore('vectra', () => {
     document.documentElement.dataset.theme = resolved
   }
 
+  function syncDurationTimer() {
+    if (durationTimer !== null) {
+      globalThis.clearInterval(durationTimer)
+      durationTimer = null
+    }
+    if (status.value === 'Connected' && connectedSince.value) {
+      durationSeconds.value = Math.max(0, Math.floor((Date.now() - connectedSince.value) / 1000))
+      durationTimer = globalThis.setInterval(() => {
+        if (connectedSince.value && status.value === 'Connected') {
+          durationSeconds.value = Math.max(
+            0,
+            Math.floor((Date.now() - connectedSince.value) / 1000),
+          )
+        }
+      }, 1000)
+    } else {
+      durationSeconds.value = 0
+    }
+  }
+
+  function applyStateSnapshot(snap: ConnectionStateSnapshot) {
+    const wasConnected = status.value === 'Connected'
+    status.value = snap.status
+    coreRunning.value = snap.coreRunning
+    corePid.value = snap.corePid
+    activeMixedPort.value = snap.mixedPort
+    runningProfileId.value = snap.activeProfileId
+    liveActiveNode.value = snap.activeNode
+    proxyMode.value = snap.mode
+    connectedSince.value = snap.connectedSince
+    lastError.value = snap.error
+    if (snap.coreVersion) {
+      settings.value.coreVersion = snap.coreVersion
+    }
+    syncDurationTimer()
+
+    if (snap.status === 'Connected' && !wasConnected) {
+      void refreshLiveProxiesAndRules()
+    } else if (snap.status !== 'Connected' && wasConnected) {
+      connections.value = []
+      connectionsTotalDown.value = 0
+      connectionsTotalUp.value = 0
+      void loadOfflineProfileNodes()
+    }
+  }
+
+  function applyTrafficPayload(payload: TrafficEventPayload) {
+    traffic.value.upSpeed = payload.upSpeed
+    traffic.value.downSpeed = payload.downSpeed
+    traffic.value.sessionUp = payload.sessionUp
+    traffic.value.sessionDown = payload.sessionDown
+    traffic.value.historyUp = payload.historyUp
+    traffic.value.historyDown = payload.historyDown
+    traffic.value.wsConnected = payload.wsConnected
+    traffic.value.historyDownCurve = [...traffic.value.historyDownCurve.slice(1), payload.downSpeed]
+    traffic.value.historyUpCurve = [...traffic.value.historyUpCurve.slice(1), payload.upSpeed]
+  }
+
   async function refreshLogsFromBackend() {
     if (!isTauriRuntime()) return
     try {
-      logs.value = await apiListOperationLogs()
+      const [opLogs, coreLogs] = await Promise.all([apiListOperationLogs(), apiGetCoreLogs()])
+      // Merge persisted app logs with live redacted core logs
+      logs.value = [...opLogs, ...coreLogs].slice(-300)
     } catch {
-      // ignore non-fatal log read failure
+      // ignore non-fatal log refresh errors
     }
   }
 
   async function clearLogs() {
     if (isTauriRuntime()) {
       try {
-        await apiClearOperationLogs()
+        await Promise.all([apiClearOperationLogs(), apiClearCoreLogs()])
       } catch (err) {
         pushToast(extractErrorMessage(err, '清空日志失败'), 'error')
         return
@@ -227,12 +307,79 @@ export const useVectraStore = defineStore('vectra', () => {
     logs.value = []
   }
 
-  async function loadActiveProfileNodes() {
+  async function refreshCoreInstallInfo() {
+    if (!isTauriRuntime()) return
+    try {
+      const info = await apiGetCoreInstallInfo()
+      coreInstallInfo.value = info
+      settings.value.coreVersion = info.installed
+        ? `Mihomo ${info.version ?? '已安装'}`
+        : `未安装（推荐 ${info.recommendedVersion}）`
+    } catch {
+      // ignore
+    }
+  }
+
+  async function refreshLiveProxiesAndRules() {
+    if (!isTauriRuntime() || status.value !== 'Connected') return
+    try {
+      const [liveGroups, liveRules] = await Promise.all([
+        apiGetLiveProxyGroups(),
+        apiGetLiveRules(),
+      ])
+
+      // Preserve any real live delay results already measured during this session
+      const existingDelays = new Map<
+        string,
+        { status: ProxyGroup['nodes'][number]['delayStatus']; ms: number | null; msg?: string | null }
+      >()
+      proxyGroups.value.forEach((g) => {
+        g.nodes.forEach((n) => {
+          if (n.delayStatus !== 'untested') {
+            existingDelays.set(n.name, {
+              status: n.delayStatus,
+              ms: n.delayMs,
+              msg: n.delayMessage,
+            })
+          }
+        })
+      })
+
+      proxyGroups.value = liveGroups.map((g) => ({
+        name: g.name,
+        type: g.groupType,
+        selected: g.selected,
+        nodes: g.nodes.map((n) => {
+          const prev = existingDelays.get(n.name)
+          return {
+            name: n.name,
+            protocol: n.protocol,
+            delayStatus: prev?.status ?? 'untested',
+            delayMs: prev?.ms ?? null,
+            delayMessage: prev?.msg ?? null,
+          }
+        }),
+      }))
+
+      if (
+        !activeGroupName.value ||
+        !proxyGroups.value.some((g) => g.name === activeGroupName.value)
+      ) {
+        activeGroupName.value = proxyGroups.value[0]?.name ?? ''
+      }
+      rules.value = liveRules
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '从内核读取代理节点失败'), 'warning')
+    }
+  }
+
+  async function loadOfflineProfileNodes() {
     if (!isTauriRuntime()) return
     const active = activeProfile.value
     if (!active) {
       proxyGroups.value = []
       activeGroupName.value = ''
+      rules.value = []
       return
     }
     try {
@@ -244,16 +391,15 @@ export const useVectraStore = defineStore('vectra', () => {
       const nodeMap = new Map(preview.nodes.map((n) => [n.name, n]))
       if (preview.groups.length > 0) {
         proxyGroups.value = preview.groups.map((g) => {
-          const groupNodes = g.proxies
-            .map((pName) => {
-              const found = nodeMap.get(pName)
-              return {
-                name: pName,
-                protocol: found ? found.protocol : 'Group / Built-in',
-                delayStatus: 'untested' as const,
-                delayMs: null,
-              }
-            })
+          const groupNodes = g.proxies.map((pName) => {
+            const found = nodeMap.get(pName)
+            return {
+              name: pName,
+              protocol: found ? found.protocol : 'Group / Built-in',
+              delayStatus: 'untested' as const,
+              delayMs: null,
+            }
+          })
           const saved = savedSelections[g.name]
           const selected =
             saved && groupNodes.some((n) => n.name === saved)
@@ -299,22 +445,49 @@ export const useVectraStore = defineStore('vectra', () => {
     if (isTauriRuntime()) {
       loadingProfiles.value = true
       try {
-        const [loadedSettings, loadedProfiles, dataDir] = await Promise.all([
-          apiGetSettings(),
-          apiListProfiles(),
-          apiGetDataDir(),
-        ])
+        if (!listenersAttached) {
+          listenersAttached = true
+          await Promise.all([
+            onStateChanged((snap) => applyStateSnapshot(snap)),
+            onTrafficTick((tick) => applyTrafficPayload(tick)),
+            onCoreLog((entry) => {
+              logs.value.push(entry)
+              if (logs.value.length > 350) {
+                logs.value.splice(0, logs.value.length - 350)
+              }
+            }),
+          ])
+        }
+
+        const [loadedSettings, loadedProfiles, dataDir, connState, trafficSnap] =
+          await Promise.all([
+            apiGetSettings(),
+            apiListProfiles(),
+            apiGetDataDir(),
+            apiGetConnectionState(),
+            apiGetTrafficSnapshot(),
+          ])
+
         settings.value = {
           ...loadedSettings,
           dataDir,
-          coreVersion: '待接入（Phase 3 集成 Mihomo）',
+          coreVersion: connState.coreVersion ? `Mihomo ${connState.coreVersion}` : '检测中…',
         }
         proxyMode.value = loadedSettings.proxyMode
         profiles.value = loadedProfiles
         applyThemeDom(loadedSettings.theme)
-        await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+        applyTrafficPayload(trafficSnap)
+        applyStateSnapshot(connState)
+
+        await refreshCoreInstallInfo()
+        if (connState.status === 'Connected') {
+          await refreshLiveProxiesAndRules()
+        } else {
+          await loadOfflineProfileNodes()
+        }
+        await refreshLogsFromBackend()
       } catch (err) {
-        pushToast(extractErrorMessage(err, '读取本地 SQLite 数据失败'), 'error')
+        pushToast(extractErrorMessage(err, '初始化本地数据与内核状态失败'), 'error')
       } finally {
         loadingProfiles.value = false
       }
@@ -329,6 +502,263 @@ export const useVectraStore = defineStore('vectra', () => {
       })
     }
   }
+
+  // --- Core Install & Connection Control ---
+
+  async function installOfficialCore() {
+    if (!isTauriRuntime() || installingCore.value) return
+    installingCore.value = true
+    try {
+      const info = await apiInstallOfficialCore()
+      coreInstallInfo.value = info
+      settings.value.coreVersion = `Mihomo ${info.version ?? '已安装'}`
+      await refreshLogsFromBackend()
+      pushToast(`已成功下载并校验安装 Mihomo ${info.version ?? ''}`, 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '下载安装内核失败'), 'error')
+    } finally {
+      installingCore.value = false
+    }
+  }
+
+  async function installLocalCoreWithDialog() {
+    if (!isTauriRuntime() || installingCore.value) return
+    try {
+      const filePath = await pickLocalCoreFile()
+      if (!filePath) return
+      installingCore.value = true
+      const info = await apiInstallLocalCore(filePath)
+      coreInstallInfo.value = info
+      settings.value.coreVersion = `Mihomo ${info.version ?? '已安装'}`
+      await refreshLogsFromBackend()
+      pushToast(`已手动导入代理内核 Mihomo ${info.version ?? ''}`, 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '手动导入内核失败'), 'error')
+    } finally {
+      installingCore.value = false
+    }
+  }
+
+  async function checkActiveConfig() {
+    if (!isTauriRuntime()) return
+    try {
+      await apiCheckActiveConfig()
+      pushToast('Mihomo 离线配置预检 (-t) 通过，可以安全启动', 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '配置预检未通过'), 'error')
+    }
+  }
+
+  async function toggleConnection() {
+    if (status.value === 'Starting' || status.value === 'Stopping') return
+    if (!isTauriRuntime()) {
+      pushToast('请在 Vectra Windows 桌面应用中启动代理内核', 'warning')
+      return
+    }
+
+    if (status.value === 'Connected') {
+      try {
+        const snap = await apiDisconnectProxy()
+        applyStateSnapshot(snap)
+        await refreshLogsFromBackend()
+        pushToast('代理内核已安全停止', 'info')
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '停止代理内核失败'), 'error')
+      }
+      return
+    }
+
+    try {
+      const snap = await apiConnectProxy()
+      applyStateSnapshot(snap)
+      await Promise.all([refreshLiveProxiesAndRules(), refreshLogsFromBackend()])
+      pushToast(
+        `代理内核已就绪（本地端口 127.0.0.1:${snap.mixedPort ?? settings.value.mixedPort}）`,
+        'success',
+      )
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '启动代理内核失败'), 'error')
+      await refreshLogsFromBackend()
+    }
+  }
+
+  async function restartCore() {
+    if (!isTauriRuntime()) return
+    try {
+      const snap = await apiRestartProxy()
+      applyStateSnapshot(snap)
+      await Promise.all([refreshLiveProxiesAndRules(), refreshLogsFromBackend()])
+      pushToast('代理内核已重启并恢复就绪', 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '重启内核失败'), 'error')
+    }
+  }
+
+  // --- Live Proxy Mode, Nodes & Delay Testing ---
+
+  async function setProxyMode(mode: ProxyMode) {
+    if (proxyMode.value === mode) return
+    proxyMode.value = mode
+    settings.value.proxyMode = mode
+    const labelMap: Record<ProxyMode, string> = {
+      rule: '规则模式',
+      global: '全局模式',
+      direct: '直连模式',
+    }
+    if (!isTauriRuntime()) {
+      pushToast(`已切换至${labelMap[mode]}`, 'info')
+      return
+    }
+    try {
+      await apiSetLiveProxyMode(mode)
+      await refreshLogsFromBackend()
+      pushToast(
+        status.value === 'Connected'
+          ? `内核已实时切换为${labelMap[mode]}`
+          : `已保存代理模式偏好：${labelMap[mode]}`,
+        'success',
+      )
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '切换代理模式失败'), 'error')
+    }
+  }
+
+  async function selectProxy(groupName: string, nodeName: string) {
+    const group = proxyGroups.value.find((g) => g.name === groupName)
+    if (!group || group.selected === nodeName) return
+
+    if (!isTauriRuntime()) {
+      group.selected = nodeName
+      return
+    }
+
+    if (status.value === 'Connected') {
+      try {
+        await apiSelectLiveProxy(groupName, nodeName)
+        group.selected = nodeName
+        await refreshLogsFromBackend()
+        pushToast(`内核已切换至节点：${nodeName}`, 'success')
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '切换节点失败'), 'error')
+      }
+    } else if (activeProfile.value) {
+      try {
+        await apiSaveProxySelection(activeProfile.value.id, groupName, nodeName)
+        group.selected = nodeName
+        pushToast(`已保存节点偏好（启动连接后生效）：${nodeName}`, 'info')
+      } catch (err) {
+        pushToast(extractErrorMessage(err, '保存节点选择失败'), 'error')
+      }
+    }
+  }
+
+  function applyDelayResultToGroups(res: DelayTestResult) {
+    proxyGroups.value.forEach((g) => {
+      g.nodes.forEach((n) => {
+        if (n.name === res.nodeName) {
+          n.delayStatus = res.status
+          n.delayMs = res.delayMs
+          n.delayMessage = res.message
+        }
+      })
+    })
+  }
+
+  async function testSingleNodeDelay(groupName: string, nodeName: string) {
+    if (!isTauriRuntime() || status.value !== 'Connected') {
+      pushToast('请先在「首页」启动代理内核，再进行真实节点延迟测试', 'info')
+      return
+    }
+    const group = proxyGroups.value.find((g) => g.name === groupName)
+    const node = group?.nodes.find((n) => n.name === nodeName)
+    if (!node || node.delayStatus === 'testing') return
+
+    node.delayStatus = 'testing'
+    node.delayMs = null
+    node.delayMessage = null
+    try {
+      const res = await apiTestLiveNodeDelay(nodeName, 5000)
+      applyDelayResultToGroups(res)
+    } catch (err) {
+      node.delayStatus = 'error'
+      node.delayMs = null
+      node.delayMessage = extractErrorMessage(err, '测速失败')
+    }
+  }
+
+  async function testGroupDelays(groupName: string) {
+    if (!isTauriRuntime() || status.value !== 'Connected') {
+      pushToast('请先在「首页」启动代理内核，再执行真实批量测速', 'info')
+      return
+    }
+    if (testingGroup.value) return
+    const group = proxyGroups.value.find((g) => g.name === groupName)
+    if (!group) return
+
+    testingGroup.value = true
+    group.nodes.forEach((n) => {
+      n.delayStatus = 'testing'
+      n.delayMs = null
+      n.delayMessage = null
+    })
+
+    try {
+      const results = await apiTestLiveGroupDelays(groupName, 5000)
+      results.forEach((r) => applyDelayResultToGroups(r))
+      const okCount = results.filter((r) => r.status === 'ok').length
+      pushToast(`测速完成：${okCount}/${results.length} 个节点可用`, 'success')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '批量延迟测试失败'), 'error')
+      group.nodes.forEach((n) => {
+        if (n.delayStatus === 'testing') n.delayStatus = 'error'
+      })
+    } finally {
+      testingGroup.value = false
+    }
+  }
+
+  // --- Live Connections (Fetched on demand when viewing Connections page) ---
+
+  async function refreshLiveConnections() {
+    if (!isTauriRuntime() || status.value !== 'Connected') {
+      connections.value = []
+      connectionsTotalDown.value = 0
+      connectionsTotalUp.value = 0
+      return
+    }
+    try {
+      const snap = await apiGetLiveConnections()
+      connections.value = snap.connections
+      connectionsTotalDown.value = snap.downloadTotal
+      connectionsTotalUp.value = snap.uploadTotal
+    } catch {
+      // keep existing UI stable on transient poll error
+    }
+  }
+
+  async function closeConnection(id: string) {
+    if (!isTauriRuntime() || status.value !== 'Connected') return
+    try {
+      await apiCloseLiveConnection(id)
+      connections.value = connections.value.filter((c) => c.id !== id)
+      pushToast('已关闭指定连接', 'info')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '关闭连接失败'), 'error')
+    }
+  }
+
+  async function closeAllConnections() {
+    if (!isTauriRuntime() || status.value !== 'Connected' || connections.value.length === 0) return
+    try {
+      await apiCloseAllLiveConnections()
+      connections.value = []
+      pushToast('已关闭全部活跃连接', 'info')
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '关闭全部连接失败'), 'error')
+    }
+  }
+
+  // --- Settings & Profiles ---
 
   async function persistSettings(silent = false): Promise<boolean> {
     if (!isTauriRuntime()) return true
@@ -359,57 +789,10 @@ export const useVectraStore = defineStore('vectra', () => {
     await persistSettings(true)
   }
 
-  async function setProxyMode(mode: ProxyMode) {
-    if (proxyMode.value === mode) return
-    proxyMode.value = mode
-    settings.value.proxyMode = mode
-    const labelMap: Record<ProxyMode, string> = {
-      rule: '规则模式',
-      global: '全局模式',
-      direct: '直连模式',
-    }
-    const ok = await persistSettings(true)
-    if (ok) {
-      pushToast(`已保存代理模式偏好：${labelMap[mode]}`, 'info')
-    }
-  }
-
-  async function toggleConnection() {
-    if (!coreReady.value) {
-      pushToast('Phase 2 暂不启动真实代理转发，代理内核连接将在 Phase 3 接入 Mihomo', 'info')
-      appendLocalLog('当前为 Phase 2（配置持久化阶段），实际代理连接将在 Phase 3 集成 Mihomo 内核后启用')
-      return
-    }
-  }
-
-  async function selectProxy(groupName: string, nodeName: string) {
-    const group = proxyGroups.value.find((g) => g.name === groupName)
-    if (!group || group.selected === nodeName) return
-    group.selected = nodeName
-
-    if (isTauriRuntime() && activeProfile.value) {
-      try {
-        await apiSaveProxySelection(activeProfile.value.id, groupName, nodeName)
-        pushToast(`已记住节点选择：${nodeName}`, 'success')
-      } catch (err) {
-        pushToast(extractErrorMessage(err, '保存节点选择失败'), 'error')
-      }
-    } else {
-      pushToast(`已选择节点：${nodeName}`, 'success')
-    }
-  }
-
-  async function testSingleNodeDelay(_groupName: string, _nodeName: string) {
-    pushToast('真实节点延迟测试将在 Phase 3 接入 Mihomo 内核 API 后启用（绝不使用随机假延迟）', 'info')
-  }
-
-  async function testGroupDelays(_groupName: string) {
-    pushToast('真实批量延迟测试将在 Phase 3 接入 Mihomo 内核 API 后启用', 'info')
-  }
-
-  // --- Real Subscription & Local Config Commands ---
-
-  async function addRemoteProfile(name: string, rawUrl: string): Promise<{ ok: boolean; error?: string }> {
+  async function addRemoteProfile(
+    name: string,
+    rawUrl: string,
+  ): Promise<{ ok: boolean; error?: string }> {
     if (!isTauriRuntime()) {
       return { ok: false, error: '请在 Vectra 桌面应用中执行真实订阅下载' }
     }
@@ -417,7 +800,10 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const added = await apiAddRemoteProfile(name, rawUrl)
       profiles.value = await apiListProfiles()
-      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      if (status.value !== 'Connected') {
+        await loadOfflineProfileNodes()
+      }
+      await refreshLogsFromBackend()
       pushToast(`已添加订阅「${added.name}」（共 ${added.nodeCount} 个节点）`, 'success')
       return { ok: true }
     } catch (err) {
@@ -441,7 +827,10 @@ export const useVectraStore = defineStore('vectra', () => {
       submittingProfile.value = true
       const imported = await apiImportLocalProfile('', filePath)
       profiles.value = await apiListProfiles()
-      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      if (status.value !== 'Connected') {
+        await loadOfflineProfileNodes()
+      }
+      await refreshLogsFromBackend()
       pushToast(`已导入本地配置「${imported.name}」（共 ${imported.nodeCount} 个节点）`, 'success')
     } catch (err) {
       pushToast(extractErrorMessage(err, '导入本地配置文件失败'), 'error')
@@ -479,13 +868,15 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const refreshed = await apiUpdateProfile(id)
       profiles.value = await apiListProfiles()
-      if (refreshed.isActive) {
-        await loadActiveProfileNodes()
+      if (refreshed.isActive && status.value === 'Connected') {
+        // Safely resynthesize runtime.yaml & restart core with updated active subscription
+        await restartCore()
+      } else if (refreshed.isActive) {
+        await loadOfflineProfileNodes()
       }
       await refreshLogsFromBackend()
       pushToast(`订阅「${refreshed.name}」更新成功（共 ${refreshed.nodeCount} 个节点）`, 'success')
     } catch (err) {
-      // Refresh list to reflect status='error' & preserved old node_count
       try {
         profiles.value = await apiListProfiles()
       } catch {
@@ -511,7 +902,12 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const summary = await apiUpdateAllProfiles()
       profiles.value = summary.profiles
-      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      if (status.value === 'Connected' && summary.succeeded > 0) {
+        await restartCore()
+      } else {
+        await loadOfflineProfileNodes()
+      }
+      await refreshLogsFromBackend()
       if (summary.failed === 0) {
         pushToast(`全部 ${summary.succeeded} 个远程订阅更新成功`, 'success')
       } else {
@@ -531,11 +927,17 @@ export const useVectraStore = defineStore('vectra', () => {
     if (!isTauriRuntime()) return
     try {
       profiles.value = await apiSetActiveProfile(id)
-      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
       const active = profiles.value.find((p) => p.id === id)
-      if (active) {
-        pushToast(`已切换当前配置：${active.name}`, 'success')
+      if (status.value === 'Connected' && runningProfileId.value !== id) {
+        pushToast(`正在切换运行配置至「${active?.name ?? ''}」…`, 'info')
+        await restartCore()
+      } else {
+        await loadOfflineProfileNodes()
+        if (active) {
+          pushToast(`已切换当前配置：${active.name}`, 'success')
+        }
       }
+      await refreshLogsFromBackend()
     } catch (err) {
       pushToast(extractErrorMessage(err, '切换配置失败'), 'error')
     }
@@ -543,33 +945,27 @@ export const useVectraStore = defineStore('vectra', () => {
 
   async function deleteProfile(id: string): Promise<void> {
     if (!isTauriRuntime()) return
+    const deletingRunning = status.value === 'Connected' && runningProfileId.value === id
     try {
+      if (deletingRunning) {
+        await apiDisconnectProxy()
+      }
       profiles.value = await apiDeleteProfile(id)
-      await Promise.all([loadActiveProfileNodes(), refreshLogsFromBackend()])
+      await Promise.all([loadOfflineProfileNodes(), refreshLogsFromBackend()])
       pushToast('已删除配置及对应本地文件', 'info')
     } catch (err) {
       pushToast(extractErrorMessage(err, '删除配置失败'), 'error')
     }
   }
 
-  // --- Settings Actions ---
-
-  function closeConnection(id: string) {
-    connections.value = connections.value.filter((c) => c.id !== id)
-  }
-
-  function closeAllConnections() {
-    connections.value = []
-  }
-
   async function toggleSystemProxy(enabled: boolean) {
     settings.value.systemProxy = enabled
-    systemProxyActive.value = false // Real Windows system proxy switching lands in Phase 4
+    systemProxyActive.value = false
     const ok = await persistSettings(true)
     if (ok) {
       pushToast(
         enabled
-          ? '已保存「开启系统代理」偏好（真实系统代理控制将在 Phase 4 启用）'
+          ? '已保存「系统代理」偏好（Windows 系统代理自动接管将在 Phase 4 实现）'
           : '已保存「关闭系统代理」偏好',
         'info',
       )
@@ -586,10 +982,7 @@ export const useVectraStore = defineStore('vectra', () => {
   }
 
   async function openDataDirectory() {
-    if (!isTauriRuntime()) {
-      pushToast('请在桌面应用中打开数据目录', 'info')
-      return
-    }
+    if (!isTauriRuntime()) return
     try {
       await apiOpenDataDir()
     } catch (err) {
@@ -660,15 +1053,15 @@ export const useVectraStore = defineStore('vectra', () => {
       }
       proxyMode.value = DEFAULT_PERSISTED_SETTINGS.proxyMode
       applyThemeDom(DEFAULT_PERSISTED_SETTINGS.theme)
-      pushToast('已恢复默认设置', 'success')
     }
   }
 
   return {
     appMeta,
     capabilities,
-    isMockMode,
-    coreReady,
+    coreInstallInfo,
+    installingCore,
+    testingGroup,
     loadingProfiles,
     submittingProfile,
     updatingAllProfiles,
@@ -677,8 +1070,12 @@ export const useVectraStore = defineStore('vectra', () => {
     settingsBusy,
     status,
     coreRunning,
+    corePid,
+    activeMixedPort,
+    runningProfileId,
     systemProxyActive,
     proxyMode,
+    connectedSince,
     durationSeconds,
     lastError,
     traffic,
@@ -689,6 +1086,8 @@ export const useVectraStore = defineStore('vectra', () => {
     activeNodeName,
     rules,
     connections,
+    connectionsTotalDown,
+    connectionsTotalUp,
     logs,
     settings,
     logDrawerOpen,
@@ -697,14 +1096,21 @@ export const useVectraStore = defineStore('vectra', () => {
     applyTheme,
     persistSettings,
     pushToast,
-    appendLocalLog,
     refreshLogsFromBackend,
     clearLogs,
+    refreshCoreInstallInfo,
+    installOfficialCore,
+    installLocalCoreWithDialog,
+    checkActiveConfig,
     toggleConnection,
+    restartCore,
     setProxyMode,
     selectProxy,
     testSingleNodeDelay,
     testGroupDelays,
+    refreshLiveConnections,
+    closeConnection,
+    closeAllConnections,
     addRemoteProfile,
     importLocalProfileWithDialog,
     editProfile,
@@ -712,8 +1118,6 @@ export const useVectraStore = defineStore('vectra', () => {
     updateAllProfiles,
     setActiveProfile,
     deleteProfile,
-    closeConnection,
-    closeAllConnections,
     toggleSystemProxy,
     toggleTunMode,
     openDataDirectory,

@@ -1,0 +1,139 @@
+use crate::database::Database;
+use crate::platform::SecretStore;
+use crate::utils::error::{AppError, AppResult};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+const KEY_API_SECRET: &str = "core_api_secret_dpapi_hex";
+const KEY_LAST_CORE_PROC: &str = "last_core_process";
+const KEY_HISTORY_TRAFFIC: &str = "history_traffic_totals";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCoreProcess {
+    pub pid: u32,
+    pub exe_path: String,
+    pub started_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoricalTrafficTotals {
+    pub total_up: u64,
+    pub total_down: u64,
+}
+
+fn get_raw(db: &Database, key: &str) -> AppResult<Option<String>> {
+    let conn = db.lock()?;
+    conn.query_row(
+        "SELECT value_json FROM runtime_state WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| AppError::with_detail("DB_QUERY_FAILED", "读取运行状态失败", e.to_string()))
+}
+
+fn set_raw(db: &Database, key: &str, value_json: &str) -> AppResult<()> {
+    let conn = db.lock()?;
+    conn.execute(
+        "INSERT INTO runtime_state (key, value_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![key, value_json, Utc::now().timestamp_millis()],
+    )
+    .map_err(|e| AppError::with_detail("DB_WRITE_FAILED", "写入运行状态失败", e.to_string()))?;
+    Ok(())
+}
+
+fn delete_raw(db: &Database, key: &str) -> AppResult<()> {
+    let conn = db.lock()?;
+    conn.execute("DELETE FROM runtime_state WHERE key = ?1", params![key])
+        .map_err(|e| AppError::with_detail("DB_DELETE_FAILED", "清理运行状态失败", e.to_string()))?;
+    Ok(())
+}
+
+/// Returns this Vectra installation's unique random 256-bit API secret.
+/// Protected at rest with Windows DPAPI; never exposed to the Vue frontend or logs.
+pub fn get_or_create_api_secret(db: &Database, secrets: &dyn SecretStore) -> AppResult<String> {
+    if let Some(hex_blob) = get_raw(db, KEY_API_SECRET)? {
+        if let Ok(enc_bytes) = decode_hex(&hex_blob) {
+            if let Ok(plain) = secrets.decrypt(&enc_bytes) {
+                if let Ok(secret) = String::from_utf8(plain) {
+                    if secret.len() >= 32 {
+                        return Ok(secret);
+                    }
+                }
+            }
+        }
+    }
+
+    // Generate a 256-bit random hex token from two v4 UUIDs hashed with SHA-256
+    let mut hasher = Sha256::new();
+    hasher.update(Uuid::new_v4().as_bytes());
+    hasher.update(Uuid::new_v4().as_bytes());
+    hasher.update(Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
+    let digest = hasher.finalize();
+    let secret = encode_hex(&digest);
+
+    let encrypted = secrets.encrypt(secret.as_bytes())?;
+    set_raw(db, KEY_API_SECRET, &encode_hex(&encrypted))?;
+    Ok(secret)
+}
+
+pub fn save_last_core_process(db: &Database, proc_info: &PersistedCoreProcess) -> AppResult<()> {
+    let json = serde_json::to_string(proc_info).map_err(|e| {
+        AppError::with_detail("STATE_SERIALIZE_FAILED", "序列化内核进程记录失败", e.to_string())
+    })?;
+    set_raw(db, KEY_LAST_CORE_PROC, &json)
+}
+
+pub fn load_last_core_process(db: &Database) -> AppResult<Option<PersistedCoreProcess>> {
+    match get_raw(db, KEY_LAST_CORE_PROC)? {
+        Some(json) => Ok(serde_json::from_str(&json).ok()),
+        None => Ok(None),
+    }
+}
+
+pub fn clear_last_core_process(db: &Database) -> AppResult<()> {
+    delete_raw(db, KEY_LAST_CORE_PROC)
+}
+
+pub fn load_history_traffic(db: &Database) -> AppResult<HistoricalTrafficTotals> {
+    match get_raw(db, KEY_HISTORY_TRAFFIC)? {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(HistoricalTrafficTotals::default()),
+    }
+}
+
+pub fn add_history_traffic(db: &Database, delta_up: u64, delta_down: u64) -> AppResult<HistoricalTrafficTotals> {
+    let mut current = load_history_traffic(db)?;
+    current.total_up = current.total_up.saturating_add(delta_up);
+    current.total_down = current.total_down.saturating_add(delta_down);
+    let json = serde_json::to_string(&current).map_err(|e| {
+        AppError::with_detail("STATE_SERIALIZE_FAILED", "序列化历史流量失败", e.to_string())
+    })?;
+    set_raw(db, KEY_HISTORY_TRAFFIC, &json)?;
+    Ok(current)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {
+    if s.len() % 2 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).map_err(|_| ())?;
+        let val = u8::from_str_radix(pair, 16).map_err(|_| ())?;
+        out.push(val);
+    }
+    Ok(out)
+}

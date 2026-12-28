@@ -1,21 +1,29 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog'
 import type {
   AppErrorPayload,
   AppMeta,
   BatchUpdateSummary,
+  ConnectionStateSnapshot,
+  CoreInstallInfo,
+  DelayTestResult,
+  LiveConnectionsSnapshot,
+  LiveProxyGroupPayload,
   LogEntry,
   PersistedSettings,
   PlatformCapabilities,
   ProfileItem,
   ProfileNodesPreview,
+  RuleEntry,
+  TrafficEventPayload,
 } from '@/types'
 
 const FALLBACK_META: AppMeta = {
   name: 'Vectra',
   version: '0.1.0',
-  phase: 'Phase 2 · 订阅与配置持久化',
-  dataMode: 'phase2',
+  phase: 'Phase 3 · 代理内核就绪',
+  dataMode: 'live',
   os: 'windows',
   arch: 'x86_64',
   license: 'MIT',
@@ -60,7 +68,7 @@ export async function fetchPlatformCapabilities(): Promise<PlatformCapabilities>
   return invoke<PlatformCapabilities>('get_platform_capabilities')
 }
 
-// --- Profiles (Real SQLite + DPAPI + HTTPS Downloader) ---
+// --- Profiles (SQLite + DPAPI + HTTPS Downloader) ---
 
 export async function apiListProfiles(): Promise<ProfileItem[]> {
   return invoke<ProfileItem[]>('list_profiles')
@@ -160,6 +168,112 @@ export async function apiClearOperationLogs(): Promise<void> {
   return invoke<void>('clear_operation_logs')
 }
 
+// --- Phase 3: Mihomo Core Lifecycle & Live API ---
+
+export async function apiGetCoreInstallInfo(): Promise<CoreInstallInfo> {
+  return invoke<CoreInstallInfo>('get_core_install_info')
+}
+
+export async function apiInstallOfficialCore(): Promise<CoreInstallInfo> {
+  return invoke<CoreInstallInfo>('install_official_core')
+}
+
+export async function apiInstallLocalCore(filePath: string): Promise<CoreInstallInfo> {
+  return invoke<CoreInstallInfo>('install_local_core', { filePath })
+}
+
+export async function apiCheckActiveConfig(): Promise<string> {
+  return invoke<string>('check_active_config')
+}
+
+export async function apiConnectProxy(): Promise<ConnectionStateSnapshot> {
+  return invoke<ConnectionStateSnapshot>('connect_proxy')
+}
+
+export async function apiDisconnectProxy(): Promise<ConnectionStateSnapshot> {
+  return invoke<ConnectionStateSnapshot>('disconnect_proxy')
+}
+
+export async function apiRestartProxy(): Promise<ConnectionStateSnapshot> {
+  return invoke<ConnectionStateSnapshot>('restart_proxy')
+}
+
+export async function apiGetConnectionState(): Promise<ConnectionStateSnapshot> {
+  return invoke<ConnectionStateSnapshot>('get_connection_state')
+}
+
+export async function apiGetTrafficSnapshot(): Promise<TrafficEventPayload> {
+  return invoke<TrafficEventPayload>('get_traffic_snapshot')
+}
+
+export async function apiGetLiveProxyGroups(): Promise<LiveProxyGroupPayload[]> {
+  return invoke<LiveProxyGroupPayload[]>('get_live_proxy_groups')
+}
+
+export async function apiSelectLiveProxy(groupName: string, nodeName: string): Promise<void> {
+  return invoke<void>('select_live_proxy', { groupName, nodeName })
+}
+
+export async function apiTestLiveNodeDelay(
+  nodeName: string,
+  timeoutMs = 5000,
+): Promise<DelayTestResult> {
+  return invoke<DelayTestResult>('test_live_node_delay', { nodeName, timeoutMs })
+}
+
+export async function apiTestLiveGroupDelays(
+  groupName: string,
+  timeoutMs = 5000,
+): Promise<DelayTestResult[]> {
+  return invoke<DelayTestResult[]>('test_live_group_delays', { groupName, timeoutMs })
+}
+
+export async function apiSetLiveProxyMode(mode: string): Promise<void> {
+  return invoke<void>('set_live_proxy_mode', { mode })
+}
+
+export async function apiGetLiveConnections(): Promise<LiveConnectionsSnapshot> {
+  return invoke<LiveConnectionsSnapshot>('get_live_connections')
+}
+
+export async function apiCloseLiveConnection(connId: string): Promise<void> {
+  return invoke<void>('close_live_connection', { connId })
+}
+
+export async function apiCloseAllLiveConnections(): Promise<void> {
+  return invoke<void>('close_all_live_connections')
+}
+
+export async function apiGetLiveRules(): Promise<RuleEntry[]> {
+  return invoke<RuleEntry[]>('get_live_rules')
+}
+
+export async function apiGetCoreLogs(): Promise<LogEntry[]> {
+  return invoke<LogEntry[]>('get_core_logs')
+}
+
+export async function apiClearCoreLogs(): Promise<void> {
+  return invoke<void>('clear_core_logs')
+}
+
+// --- Tauri Realtime Event Subscriptions ---
+
+export async function onStateChanged(
+  handler: (payload: ConnectionStateSnapshot) => void,
+): Promise<UnlistenFn> {
+  return listen<ConnectionStateSnapshot>('vectra://state-changed', (e) => handler(e.payload))
+}
+
+export async function onTrafficTick(
+  handler: (payload: TrafficEventPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<TrafficEventPayload>('vectra://traffic', (e) => handler(e.payload))
+}
+
+export async function onCoreLog(handler: (payload: LogEntry) => void): Promise<UnlistenFn> {
+  return listen<LogEntry>('vectra://log', (e) => handler(e.payload))
+}
+
 // --- Native File Dialogs ---
 
 export async function pickLocalYamlFile(): Promise<string | null> {
@@ -167,6 +281,15 @@ export async function pickLocalYamlFile(): Promise<string | null> {
     title: '选择本地 Clash YAML 配置文件',
     multiple: false,
     filters: [{ name: 'Clash YAML 配置', extensions: ['yaml', 'yml'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function pickLocalCoreFile(): Promise<string | null> {
+  const selected = await openFileDialog({
+    title: '选择官方 Mihomo 内核压缩包 (.zip) 或可执行文件 (.exe)',
+    multiple: false,
+    filters: [{ name: '代理内核文件', extensions: ['zip', 'exe'] }],
   })
   return typeof selected === 'string' ? selected : null
 }

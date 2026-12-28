@@ -1,8 +1,8 @@
 export type ConnectionStatus =
   | 'Disconnected'
-  | 'Connecting'
+  | 'Starting'
   | 'Connected'
-  | 'Disconnecting'
+  | 'Stopping'
   | 'Error'
 
 export type ProxyMode = 'rule' | 'global' | 'direct'
@@ -42,13 +42,49 @@ export interface PlatformCapabilities {
   tunReady: boolean
 }
 
-export interface TrafficSnapshot {
+export interface CoreInstallInfo {
+  installed: boolean
+  version: string | null
+  rawVersionOutput: string | null
+  exePath: string
+  sha256: string | null
+  os: string
+  arch: string
+  archSupported: boolean
+  recommendedVersion: string
+  officialAssetName: string
+  officialSourceUrl: string
+  manualInstallHint: string
+}
+
+export interface ConnectionStateSnapshot {
+  status: ConnectionStatus
+  coreRunning: boolean
+  corePid: number | null
+  coreVersion: string | null
+  mixedPort: number | null
+  controllerPort: number | null
+  activeProfileId: string | null
+  activeProfileName: string | null
+  activeNode: string | null
+  mode: ProxyMode
+  connectedSince: number | null
+  error: string | null
+}
+
+export interface TrafficEventPayload {
   upSpeed: number
   downSpeed: number
-  totalUp: number
-  totalDown: number
-  historyDown: number[]
-  historyUp: number[]
+  sessionUp: number
+  sessionDown: number
+  historyUp: number
+  historyDown: number
+  wsConnected: boolean
+}
+
+export interface TrafficSnapshot extends TrafficEventPayload {
+  historyDownCurve: number[]
+  historyUpCurve: number[]
 }
 
 export interface ProfileItem {
@@ -97,11 +133,32 @@ export interface ProfileNodesPreview {
   groups: ParsedProxyGroup[]
 }
 
+export interface LiveProxyNodePayload {
+  name: string
+  protocol: string
+  alive: boolean
+}
+
+export interface LiveProxyGroupPayload {
+  name: string
+  groupType: string
+  selected: string
+  nodes: LiveProxyNodePayload[]
+}
+
+export interface DelayTestResult {
+  nodeName: string
+  status: 'ok' | 'timeout' | 'error'
+  delayMs: number | null
+  message: string | null
+}
+
 export interface ProxyNode {
   name: string
   protocol: string
   delayStatus: DelayTestStatus
   delayMs: number | null
+  delayMessage?: string | null
 }
 
 export interface ProxyGroup {
@@ -113,7 +170,7 @@ export interface ProxyGroup {
 
 export interface RuleEntry {
   id: number
-  type: string
+  ruleType: string
   payload: string
   target: string
 }
@@ -121,12 +178,19 @@ export interface RuleEntry {
 export interface ActiveConnection {
   id: string
   target: string
-  network: 'TCP' | 'UDP'
+  network: string
+  chains: string[]
   proxyNode: string
   rule: string
   uploadBytes: number
   downloadBytes: number
-  startedAt: number
+  startedAt: number | null
+}
+
+export interface LiveConnectionsSnapshot {
+  downloadTotal: number
+  uploadTotal: number
+  connections: ActiveConnection[]
 }
 
 export interface LogEntry {

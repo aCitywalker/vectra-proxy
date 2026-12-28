@@ -4,12 +4,14 @@ import { useRouter } from 'vue-router'
 import {
   ArrowDown,
   ArrowUp,
+  Download,
   Globe,
   Power,
   RefreshCw,
   Terminal,
   Loader2,
   ShieldCheck,
+  AlertTriangle,
 } from 'lucide-vue-next'
 import { useVectraStore } from '@/stores/useVectraStore'
 import { formatBytes, formatDuration, formatSpeed } from '@/utils/format'
@@ -28,18 +30,18 @@ const statusDisplay = computed(() => {
         bg: 'var(--status-connected-bg)',
         btnLabel: '断开连接',
       }
-    case 'Connecting':
+    case 'Starting':
       return {
-        label: '正在连接…',
-        en: 'Connecting',
+        label: '正在启动内核…',
+        en: 'Starting',
         color: 'var(--status-connecting)',
         bg: 'var(--status-connecting-bg)',
-        btnLabel: '连接中…',
+        btnLabel: '启动中…',
       }
-    case 'Disconnecting':
+    case 'Stopping':
       return {
-        label: '正在断开…',
-        en: 'Disconnecting',
+        label: '正在停止内核…',
+        en: 'Stopping',
         color: 'var(--status-connecting)',
         bg: 'var(--status-connecting-bg)',
         btnLabel: '断开中…',
@@ -69,13 +71,15 @@ const modeLabels: Record<ProxyMode, string> = {
   direct: '直连模式',
 }
 
-const isBusy = computed(
-  () => store.status === 'Connecting' || store.status === 'Disconnecting',
+const isBusy = computed(() => store.status === 'Starting' || store.status === 'Stopping')
+
+const coreMissing = computed(
+  () => store.coreInstallInfo !== null && !store.coreInstallInfo.installed,
 )
 
-// Lightweight pure-SVG sparkline path (zero chart library overhead)
+// Lightweight pure-SVG sparkline path driven by live WebSocket `/traffic` downSpeed samples
 const sparklinePath = computed(() => {
-  const pts = store.traffic.historyDown
+  const pts = store.traffic.historyDownCurve
   const max = Math.max(...pts, 1)
   const w = 220
   const h = 42
@@ -100,23 +104,62 @@ async function handleQuickUpdateSub() {
 <template>
   <div class="space-y-5">
     <!-- Page Header -->
-    <div class="flex items-end justify-between">
+    <div class="flex flex-wrap items-end justify-between gap-2">
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">首页</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          一键控制连接状态，随时掌握节点与流量情况
+          一键启停代理内核，实时掌控节点状态与网络流量
         </p>
       </div>
       <div class="flex items-center gap-2 text-xs text-[var(--text-muted)]">
         <ShieldCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
         <span>
-          系统代理：
-          <strong class="font-medium text-[var(--text-secondary)]">
-            {{ store.systemProxyActive ? `已开启 (127.0.0.1:${store.settings.mixedPort})` : '未开启' }}
+          本地代理端口：
+          <strong class="tabular-nums font-mono font-medium text-[var(--text-secondary)]">
+            {{
+              store.status === 'Connected'
+                ? `127.0.0.1:${store.activeMixedPort ?? store.settings.mixedPort}`
+                : '未监听'
+            }}
           </strong>
         </span>
       </div>
     </div>
+
+    <!-- Missing Core Install Prompt -->
+    <section
+      v-if="coreMissing"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-connecting)]/40 bg-[var(--status-connecting-bg)] px-5 py-3.5"
+    >
+      <div class="flex items-start gap-2.5 text-xs">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-connecting)]" />
+        <div>
+          <div class="font-medium text-[var(--text-primary)]">尚未安装 Mihomo 代理内核</div>
+          <p class="mt-0.5 text-[var(--text-secondary)]">
+            可一键下载并校验官方稳定版（{{ store.coreInstallInfo?.recommendedVersion }}），或在无法联网时前往设置页手动导入内核文件。
+          </p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          :disabled="store.installingCore"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+          @click="store.installOfficialCore"
+        >
+          <Loader2 v-if="store.installingCore" class="h-3.5 w-3.5 animate-spin" />
+          <Download v-else class="h-3.5 w-3.5" />
+          {{ store.installingCore ? '下载校验中…' : '一键安装官方内核' }}
+        </button>
+        <button
+          type="button"
+          class="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          @click="router.push('/settings')"
+        >
+          手动导入
+        </button>
+      </div>
+    </section>
 
     <!-- Hero Connection Control Panel -->
     <section
@@ -136,6 +179,12 @@ async function handleQuickUpdateSub() {
               {{ statusDisplay.label }}
             </span>
             <span class="text-xs text-[var(--text-muted)]">{{ statusDisplay.en }}</span>
+            <span
+              v-if="store.corePid"
+              class="tabular-nums rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]"
+            >
+              PID {{ store.corePid }}
+            </span>
           </div>
 
           <div class="grid grid-cols-1 gap-x-8 gap-y-2 pt-1 sm:grid-cols-3">
@@ -189,8 +238,14 @@ async function handleQuickUpdateSub() {
     <section class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
       <div class="flex items-center justify-between">
         <h2 class="text-xs font-medium tracking-wide text-[var(--text-muted)]">实时流量监控</h2>
-        <span v-if="!store.coreReady" class="text-[11px] text-[var(--text-muted)]">
-          待接入（Phase 3 集成 Mihomo 内核后展示真实流量）
+        <span class="text-[11px] text-[var(--text-muted)]">
+          {{
+            store.status === 'Connected'
+              ? store.traffic.wsConnected
+                ? '内核 WebSocket 实时推送 (~1Hz)'
+                : '流量通道重连中…'
+              : '连接代理后自动开始实时统计'
+          }}
         </span>
       </div>
 
@@ -216,16 +271,16 @@ async function handleQuickUpdateSub() {
         </div>
 
         <div>
-          <div class="text-xs text-[var(--text-muted)]">累计下载</div>
-          <div class="tabular-nums mt-1 text-base font-medium text-[var(--text-secondary)]">
-            {{ formatBytes(store.traffic.totalDown) }}
+          <div class="text-xs text-[var(--text-muted)]">本次连接（下 / 上）</div>
+          <div class="tabular-nums mt-1 text-sm font-medium text-[var(--text-primary)]">
+            {{ formatBytes(store.traffic.sessionDown) }} / {{ formatBytes(store.traffic.sessionUp) }}
           </div>
         </div>
 
         <div>
-          <div class="text-xs text-[var(--text-muted)]">累计上传</div>
-          <div class="tabular-nums mt-1 text-base font-medium text-[var(--text-secondary)]">
-            {{ formatBytes(store.traffic.totalUp) }}
+          <div class="text-xs text-[var(--text-muted)]">历史累计（下 / 上）</div>
+          <div class="tabular-nums mt-1 text-sm font-medium text-[var(--text-secondary)]">
+            {{ formatBytes(store.traffic.historyDown) }} / {{ formatBytes(store.traffic.historyUp) }}
           </div>
         </div>
       </div>

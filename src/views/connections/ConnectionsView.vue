@@ -1,11 +1,31 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Search, X, Unplug } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { Search, X, Unplug, RefreshCw } from 'lucide-vue-next'
 import { useVectraStore } from '@/stores/useVectraStore'
 import { formatBytes, formatDuration } from '@/utils/format'
 
 const store = useVectraStore()
 const searchQuery = ref('')
+const nowTick = ref(Date.now())
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
+// On-demand polling strictly while the Connections view is mounted (zero background waste)
+onMounted(() => {
+  void store.refreshLiveConnections()
+  pollTimer = globalThis.setInterval(() => {
+    nowTick.value = Date.now()
+    if (store.status === 'Connected') {
+      void store.refreshLiveConnections()
+    }
+  }, 1500)
+})
+
+onUnmounted(() => {
+  if (pollTimer !== null) {
+    globalThis.clearInterval(pollTimer)
+    pollTimer = null
+  }
+})
 
 const filteredConnections = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -14,19 +34,14 @@ const filteredConnections = computed(() => {
     (c) =>
       c.target.toLowerCase().includes(q) ||
       c.proxyNode.toLowerCase().includes(q) ||
+      c.chains.join(' -> ').toLowerCase().includes(q) ||
       c.rule.toLowerCase().includes(q),
   )
 })
 
-const totalActiveDown = computed(() =>
-  store.connections.reduce((sum, c) => sum + c.downloadBytes, 0),
-)
-const totalActiveUp = computed(() =>
-  store.connections.reduce((sum, c) => sum + c.uploadBytes, 0),
-)
-
-function connDuration(startedAt: number): string {
-  return formatDuration(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
+function connDuration(startedAt: number | null): string {
+  if (startedAt === null) return '不可用'
+  return formatDuration(Math.max(0, Math.floor((nowTick.value - startedAt) / 1000)))
 }
 </script>
 
@@ -36,19 +51,31 @@ function connDuration(startedAt: number): string {
       <div>
         <h1 class="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">连接管理</h1>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          查看当前通过代理内核的活跃连接，支持按需断开指定连接
+          实时读取 Mihomo 活跃连接列表，支持按需关闭指定或全部连接
         </p>
       </div>
 
-      <button
-        type="button"
-        :disabled="store.connections.length === 0"
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--status-error)] hover:text-[var(--status-error)] disabled:cursor-not-allowed disabled:opacity-45"
-        @click="store.closeAllConnections"
-      >
-        <Unplug class="h-3.5 w-3.5" />
-        断开全部连接
-      </button>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          :disabled="store.status !== 'Connected'"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+          @click="store.refreshLiveConnections"
+        >
+          <RefreshCw class="h-3.5 w-3.5" />
+          刷新
+        </button>
+
+        <button
+          type="button"
+          :disabled="store.connections.length === 0"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--status-error)] hover:text-[var(--status-error)] disabled:cursor-not-allowed disabled:opacity-45"
+          @click="store.closeAllConnections"
+        >
+          <Unplug class="h-3.5 w-3.5" />
+          断开全部连接
+        </button>
+      </div>
     </div>
 
     <!-- Compact Metrics + Search -->
@@ -61,15 +88,15 @@ function connDuration(startedAt: number): string {
           </strong>
         </span>
         <span>
-          下载
+          本次下载
           <strong class="tabular-nums ml-1 text-[var(--text-primary)]">
-            {{ formatBytes(totalActiveDown) }}
+            {{ formatBytes(store.connectionsTotalDown) }}
           </strong>
         </span>
         <span>
-          上传
+          本次上传
           <strong class="tabular-nums ml-1 text-[var(--text-primary)]">
-            {{ formatBytes(totalActiveUp) }}
+            {{ formatBytes(store.connectionsTotalUp) }}
           </strong>
         </span>
       </div>
@@ -81,7 +108,7 @@ function connDuration(startedAt: number): string {
         <input
           v-model="searchQuery"
           type="text"
-          placeholder="搜索目标地址或节点…"
+          placeholder="搜索目标地址、链路或规则…"
           class="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pr-3 pl-8 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
         />
       </div>
@@ -95,8 +122,8 @@ function connDuration(startedAt: number): string {
       >
         {{
           store.status === 'Connected'
-            ? '当前没有匹配的活跃连接'
-            : '代理未连接。在「首页」开启连接后，此处将实时展示活跃连接。'
+            ? '当前暂无通过本地代理端口的活跃连接'
+            : '代理内核未启动。在「首页」开启连接并通过本地代理端口访问网络后，此处将实时展示连接。'
         }}
       </div>
 
@@ -105,7 +132,7 @@ function connDuration(startedAt: number): string {
           <thead>
             <tr class="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
               <th class="px-4 py-2.5 font-medium">目标地址</th>
-              <th class="px-4 py-2.5 font-medium">代理节点</th>
+              <th class="px-4 py-2.5 font-medium">代理链路</th>
               <th class="px-4 py-2.5 font-medium text-right">上传</th>
               <th class="px-4 py-2.5 font-medium text-right">下载</th>
               <th class="px-4 py-2.5 font-medium text-right">时长</th>
@@ -127,7 +154,9 @@ function connDuration(startedAt: number): string {
                 </div>
                 <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">{{ conn.rule }}</div>
               </td>
-              <td class="px-4 py-3 text-[var(--text-secondary)]">{{ conn.proxyNode }}</td>
+              <td class="px-4 py-3 text-[var(--text-secondary)]">
+                {{ conn.chains.length > 0 ? conn.chains.join(' → ') : conn.proxyNode }}
+              </td>
               <td class="tabular-nums px-4 py-3 text-right text-[var(--text-secondary)]">
                 {{ formatBytes(conn.uploadBytes) }}
               </td>

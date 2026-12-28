@@ -33,14 +33,16 @@ const navItems = [
 ]
 
 const coreBadge = computed(() => {
-  if (store.isMockMode) {
-    return store.coreRunning
-      ? { label: '内核运行中', dot: 'bg-[var(--status-connected)]' }
-      : { label: '内核：待 Phase 3 接入', dot: 'bg-[var(--status-idle)]' }
+  if (store.coreRunning) {
+    return {
+      label: `内核运行中${store.activeMixedPort ? ` · :${store.activeMixedPort}` : ''}`,
+      dot: 'bg-[var(--status-connected)]',
+    }
   }
-  return store.coreRunning
-    ? { label: '内核运行中', dot: 'bg-[var(--status-connected)]' }
-    : { label: '内核未启动', dot: 'bg-[var(--status-idle)]' }
+  if (store.coreInstallInfo && !store.coreInstallInfo.installed) {
+    return { label: '内核：未安装', dot: 'bg-[var(--status-connecting)]' }
+  }
+  return { label: '内核：已就绪（未启动）', dot: 'bg-[var(--status-idle)]' }
 })
 
 function cycleTheme() {
@@ -140,20 +142,25 @@ const themeLabel = computed(() => {
 
     <!-- Right Content Area -->
     <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-      <!-- Explicit Prototype Mode Banner (Phase 1 only, removed automatically when dataMode === 'live') -->
+      <!-- Subtle Phase 3 local-proxy scope hint (Phase 4 adds Windows system proxy takeover) -->
       <div
-        v-if="store.isMockMode"
+        v-if="!store.systemProxyActive && store.status === 'Connected'"
         class="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-1.5 text-[12px] text-[var(--text-muted)]"
       >
         <div class="flex items-center gap-2">
-        <span
-          class="inline-flex items-center rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]"
-        >
-          {{ store.appMeta.phase }}
-        </span>
-        <span>订阅管理、本地设置与节点选择已接入真实 SQLite 持久化；代理流量转发与测速将在 Phase 3 接入 Mihomo 内核。</span>
+          <span
+            class="inline-flex items-center rounded bg-[var(--status-connected-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--status-connected)]"
+          >
+            本地代理就绪
+          </span>
+          <span>
+            HTTP / SOCKS5 混合监听已开启于
+            <strong class="font-mono text-[var(--text-primary)]">
+              127.0.0.1:{{ store.activeMixedPort ?? store.settings.mixedPort }}
+            </strong>
+            （Windows 系统代理自动接管将在 Phase 4 实现）。
+          </span>
         </div>
-        <span class="hidden text-[11px] sm:inline">MIT · Windows Desktop</span>
       </div>
 
       <main class="flex-1 overflow-y-auto px-7 py-6">

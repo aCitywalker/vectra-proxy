@@ -191,6 +191,83 @@ impl RuntimeConfigBuilder {
         })
     }
 
+    /// Synthesizes an isolated, short-lived probe YAML for standalone node delay testing
+    /// WITHOUT modifying the user's original profile YAML, WITHOUT binding the user's formal
+    /// `mixed_port`, WITHOUT enabling TUN, and WITHOUT touching Windows system proxy.
+    pub fn build_probe(
+        raw_yaml_path: &Path,
+        probe_yaml_path: &Path,
+        probe_mixed_port: u16,
+        probe_controller_port: u16,
+        api_secret: &str,
+    ) -> AppResult<BuiltRuntimeConfig> {
+        if raw_yaml_path == probe_yaml_path {
+            return Err(AppError::new(
+                "PROBE_PATH_CONFLICT",
+                "安全保护拦截：测速配置路径不得与原始订阅路径相同",
+            ));
+        }
+
+        let raw_content = fs::read_to_string(raw_yaml_path).map_err(|e| {
+            AppError::with_detail(
+                "PROBE_RAW_YAML_READ_FAILED",
+                "无法读取订阅原始 YAML 配置文件",
+                e.to_string(),
+            )
+        })?;
+
+        let mut doc: Value = serde_yaml_ng::from_str(&raw_content).map_err(|e| {
+            AppError::with_detail(
+                "PROBE_RAW_YAML_INVALID",
+                "订阅 YAML 格式无效，无法执行自动测速",
+                e.to_string(),
+            )
+        })?;
+
+        let root = doc.as_mapping_mut().ok_or_else(|| {
+            AppError::new(
+                "PROBE_YAML_ROOT_INVALID",
+                "订阅根节点不是合法的 YAML 对象",
+            )
+        })?;
+
+        for key in ["port", "socks-port", "redir-port", "tproxy-port", "external-controller-tls"] {
+            root.remove(Value::String(key.into()));
+        }
+
+        let controller_addr = format!("127.0.0.1:{probe_controller_port}");
+        set_key(root, "mixed-port", Value::Number(probe_mixed_port.into()));
+        set_key(root, "allow-lan", Value::Bool(false));
+        set_key(root, "bind-address", Value::String("127.0.0.1".into()));
+        set_key(root, "mode", Value::String("rule".into()));
+        set_key(root, "log-level", Value::String("warning".into()));
+        set_key(
+            root,
+            "external-controller",
+            Value::String(controller_addr.clone()),
+        );
+        set_key(root, "secret", Value::String(api_secret.to_string()));
+
+        if let Some(tun_val) = root.get_mut(Value::String("tun".into())) {
+            if let Some(tun_map) = tun_val.as_mapping_mut() {
+                set_key(tun_map, "enable", Value::Bool(false));
+            }
+        }
+
+        let serialized = serde_yaml_ng::to_string(&doc).map_err(|e| {
+            AppError::with_detail("PROBE_YAML_SERIALIZE_FAILED", "生成测速运行配置失败", e.to_string())
+        })?;
+
+        write_runtime_atomically(probe_yaml_path, serialized.as_bytes())?;
+
+        Ok(BuiltRuntimeConfig {
+            runtime_yaml_path: probe_yaml_path.to_path_buf(),
+            controller_addr,
+            mixed_port: probe_mixed_port,
+            conflict_notices: Vec::new(),
+        })
+    }
+
     /// Runs Mihomo's official pre-flight configuration check (`mihomo -t -d <dir> -f <file>`).
     pub fn validate_with_mihomo(
         core_exe: &Path,

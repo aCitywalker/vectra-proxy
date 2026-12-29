@@ -34,8 +34,10 @@ const filteredNodes = computed(() => {
 
 function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
   switch (node.delayStatus) {
+    case 'pending':
+      return { text: '待测试', colorClass: 'text-[var(--text-muted)]' }
     case 'testing':
-      return { text: '测试中', colorClass: 'text-[var(--accent-text)]' }
+      return { text: '测速中…', colorClass: 'text-[var(--accent-text)]' }
     case 'ok': {
       const ms = node.delayMs ?? 0
       if (ms <= 100) return { text: `${ms} ms`, colorClass: 'text-[var(--status-connected)]' }
@@ -45,9 +47,9 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
     case 'timeout':
       return { text: '超时', colorClass: 'text-[var(--status-connecting)]' }
     case 'error':
-      return { text: '失败', colorClass: 'text-[var(--status-error)]' }
+      return { text: '连接失败', colorClass: 'text-[var(--status-error)]' }
     default:
-      return { text: '未测试', colorClass: 'text-[var(--text-muted)]' }
+      return { text: '未测速', colorClass: 'text-[var(--text-muted)]' }
   }
 }
 </script>
@@ -61,8 +63,8 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
           {{
             store.status === 'Connected'
-              ? '已连接 Mihomo 实时节点列表，点击即可切换并持久化；点击右侧延迟可真实测速'
-              : '当前展示已解析的配置节点；在「首页」启动代理内核后即可实时切换与测速'
+              ? '已连接代理内核，点击节点立即切换；支持随时单独或分组重新测速'
+              : '无需先连接代理即可查看与测速全部节点，选中节点后前往「首页」一键连接'
           }}
         </p>
       </div>
@@ -70,15 +72,83 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
       <button
         v-if="currentGroup"
         type="button"
-        :disabled="store.testingGroup || store.status !== 'Connected'"
+        :disabled="store.testingGroup || store.isTestingActiveProfile"
         class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         @click="store.testGroupDelays(currentGroup.name)"
       >
-        <Loader2 v-if="store.testingGroup" class="h-3.5 w-3.5 animate-spin" />
+        <Loader2 v-if="store.testingGroup || store.isTestingActiveProfile" class="h-3.5 w-3.5 animate-spin" />
         <Zap v-else class="h-3.5 w-3.5" />
-        {{ store.testingGroup ? '正在测速…' : '测试当前组延迟' }}
+        {{ store.isTestingActiveProfile ? '测速进行中…' : '测试当前组延迟' }}
       </button>
     </div>
+
+    <!-- Real-time Delay Test Progress Summary Bar -->
+    <section
+      v-if="store.activeProfileDelayTask && store.activeProfileDelayTask.total > 0"
+      class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-3">
+          <span
+            v-if="store.activeProfileDelayTask.status === 'running'"
+            class="inline-flex items-center gap-1.5 font-medium text-[var(--accent-text)]"
+          >
+            <Loader2 class="h-3.5 w-3.5 animate-spin" />
+            正在测试节点延迟
+          </span>
+          <span
+            v-else-if="store.activeProfileDelayTask.status === 'completed'"
+            class="font-medium text-[var(--status-connected)]"
+          >
+            测速已完成
+          </span>
+          <span
+            v-else-if="store.activeProfileDelayTask.status === 'failed'"
+            class="font-medium text-[var(--status-error)]"
+          >
+            测速失败：{{ store.activeProfileDelayTask.error ?? '内核不可用' }}
+          </span>
+          <span v-else class="text-[var(--text-muted)]">测速已取消</span>
+
+          <span class="tabular-nums text-[var(--text-secondary)]">
+            测速进度：{{ store.activeProfileDelayTask.completed }} /
+            {{ store.activeProfileDelayTask.total }}
+          </span>
+          <span class="tabular-nums text-[var(--status-connected)]">
+            成功：{{ store.activeProfileDelayTask.succeeded }} 个
+          </span>
+          <span class="tabular-nums text-[var(--text-muted)]">
+            失败：{{ store.activeProfileDelayTask.failed }} 个
+          </span>
+        </div>
+
+        <span class="text-[11px] text-[var(--text-muted)]">
+          {{ store.status === 'Connected' ? '复用当前内核实时测速' : '独立后台测速（不开启系统代理与 TUN）' }}
+        </span>
+      </div>
+      <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+        <div
+          class="h-full rounded-full transition-all duration-200"
+          :class="
+            store.activeProfileDelayTask.status === 'failed'
+              ? 'bg-[var(--status-error)]'
+              : store.activeProfileDelayTask.status === 'completed'
+                ? 'bg-[var(--status-connected)]'
+                : 'bg-[var(--accent)]'
+          "
+          :style="{
+            width: `${Math.min(
+              100,
+              Math.round(
+                (store.activeProfileDelayTask.completed /
+                  Math.max(store.activeProfileDelayTask.total, 1)) *
+                  100,
+              ),
+            )}%`,
+          }"
+        />
+      </div>
+    </section>
 
     <!-- Proxy Group Tabs -->
     <div class="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-3">
@@ -174,10 +244,10 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
 
         <button
           type="button"
-          :disabled="store.status !== 'Connected' || node.delayStatus === 'testing'"
-          class="tabular-nums inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-55"
+          :disabled="node.delayStatus === 'testing'"
+          class="tabular-nums inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)] disabled:cursor-wait disabled:opacity-70"
           :class="delayDisplay(node).colorClass"
-          :title="store.status === 'Connected' ? '点击单独测试该节点延迟' : '启动代理连接后可测速'"
+          title="点击单独测试该节点延迟（无需先连接代理）"
           @click.stop="currentGroup && store.testSingleNodeDelay(currentGroup.name, node.name)"
         >
           <Loader2 v-if="node.delayStatus === 'testing'" class="h-3 w-3 animate-spin" />

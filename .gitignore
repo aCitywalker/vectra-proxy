@@ -29,6 +29,9 @@ resources/core/*.dll
 resources/core/*.dat
 resources/core/*.mmdb
 resources/core/*.metadb
+src-tauri/resources/core/*.exe
+src-tauri/resources/core/*.dll
+src-tauri/resources/core/*.zip
 
 # Logs & temporary files
 logs/

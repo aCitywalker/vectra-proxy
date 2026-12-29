@@ -10,6 +10,7 @@ import {
   X,
   AlertCircle,
   Loader2,
+  Zap,
 } from 'lucide-vue-next'
 import { useVectraStore } from '@/stores/useVectraStore'
 import { formatRelativeTime } from '@/utils/format'
@@ -193,7 +194,7 @@ async function confirmDelete() {
             </div>
 
             <div class="mt-1.5 flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--text-muted)]">
-              <span class="tabular-nums">{{ item.nodeCount }} 个节点</span>
+              <span class="tabular-nums">已解析节点：{{ item.nodeCount }} 个</span>
               <span>更新于 {{ formatRelativeTime(item.updatedAt) }}</span>
               <span
                 v-if="store.updatingProfileIds[item.id]"
@@ -204,6 +205,84 @@ async function confirmDelete() {
               <span v-else-if="item.status === 'error'" class="text-[var(--status-error)]">
                 上次更新失败（已保留旧配置）：{{ item.lastError ?? '未知错误' }}
               </span>
+            </div>
+
+            <!-- Real-time per-profile auto/manual delay test progress -->
+            <div
+              v-if="store.delayTasksByProfile[item.id]"
+              class="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px]"
+              @click.stop
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-3">
+                  <span
+                    v-if="store.delayTasksByProfile[item.id].status === 'running'"
+                    class="inline-flex items-center gap-1 font-medium text-[var(--accent-text)]"
+                  >
+                    <Loader2 class="h-3 w-3 animate-spin" />
+                    正在自动测速
+                  </span>
+                  <span
+                    v-else-if="store.delayTasksByProfile[item.id].status === 'completed'"
+                    class="font-medium text-[var(--status-connected)]"
+                  >
+                    测速完成
+                  </span>
+                  <span
+                    v-else-if="store.delayTasksByProfile[item.id].status === 'failed'"
+                    class="font-medium text-[var(--status-error)]"
+                  >
+                    测速失败：{{ store.delayTasksByProfile[item.id].error ?? '内核未就绪' }}
+                  </span>
+                  <span v-else class="text-[var(--text-muted)]">测速已取消</span>
+
+                  <span class="tabular-nums text-[var(--text-secondary)]">
+                    进度：{{ store.delayTasksByProfile[item.id].completed }} /
+                    {{ store.delayTasksByProfile[item.id].total }}
+                  </span>
+                  <span class="tabular-nums text-[var(--status-connected)]">
+                    成功：{{ store.delayTasksByProfile[item.id].succeeded }}
+                  </span>
+                  <span class="tabular-nums text-[var(--text-muted)]">
+                    失败：{{ store.delayTasksByProfile[item.id].failed }}
+                  </span>
+                </div>
+
+                <button
+                  v-if="store.delayTasksByProfile[item.id].status !== 'running'"
+                  type="button"
+                  class="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  @click="store.retestProfileAllNodes(item.id)"
+                >
+                  <Zap class="h-3 w-3" />
+                  重新测速
+                </button>
+              </div>
+              <div
+                v-if="store.delayTasksByProfile[item.id].total > 0"
+                class="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
+              >
+                <div
+                  class="h-full rounded-full transition-all duration-200"
+                  :class="
+                    store.delayTasksByProfile[item.id].status === 'failed'
+                      ? 'bg-[var(--status-error)]'
+                      : store.delayTasksByProfile[item.id].status === 'completed'
+                        ? 'bg-[var(--status-connected)]'
+                        : 'bg-[var(--accent)]'
+                  "
+                  :style="{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        (store.delayTasksByProfile[item.id].completed /
+                          Math.max(store.delayTasksByProfile[item.id].total, 1)) *
+                          100,
+                      ),
+                    )}%`,
+                  }"
+                />
+              </div>
             </div>
           </div>
         </div>

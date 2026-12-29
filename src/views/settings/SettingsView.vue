@@ -305,7 +305,28 @@ function handleConfigCheck() {
       <div class="divide-y divide-[var(--border-subtle)]">
         <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <div class="min-w-0 flex-1">
-            <div class="text-sm text-[var(--text-primary)]">代理内核版本（Mihomo 独立进程）</div>
+            <div class="flex flex-wrap items-center gap-2 text-sm text-[var(--text-primary)]">
+              <span>代理内核版本（Mihomo 独立进程）</span>
+              <span
+                v-if="store.coreInstallInfo"
+                class="rounded px-1.5 py-0.5 text-[11px]"
+                :class="
+                  store.coreInstallInfo.integrityVerified
+                    ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                    : 'bg-[var(--status-error-bg)] text-[var(--status-error)]'
+                "
+              >
+                {{
+                  store.coreInstallInfo.integrityError
+                    ? '校验异常'
+                    : store.coreInstallInfo.source === 'bundled'
+                      ? '内置官方内核 · 校验通过'
+                      : store.coreInstallInfo.source === 'user'
+                        ? '用户自定义内核'
+                        : '内核文件缺失'
+                }}
+              </span>
+            </div>
             <div class="mt-0.5 text-xs text-[var(--text-muted)]">{{ store.settings.coreVersion }}</div>
             <div
               v-if="store.coreInstallInfo?.exePath"
@@ -314,10 +335,10 @@ function handleConfigCheck() {
               路径：{{ store.coreInstallInfo.exePath }}
             </div>
             <div
-              v-if="store.coreInstallInfo && !store.coreInstallInfo.installed"
-              class="mt-1 text-[11px] text-[var(--status-connecting)]"
+              v-if="store.coreInstallInfo?.integrityError"
+              class="mt-1 text-[11px] text-[var(--status-error)]"
             >
-              {{ store.coreInstallInfo.manualInstallHint }}
+              {{ store.coreInstallInfo.integrityError }}
             </div>
           </div>
           <span
@@ -333,23 +354,16 @@ function handleConfigCheck() {
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
-          <div class="text-xs text-[var(--text-muted)]">内核安装、校验与维护</div>
+          <div class="text-xs text-[var(--text-muted)]">内核完整性校验与维护（安装即内置，无需手动下载）</div>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              :disabled="store.installingCore || store.coreRunning"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-              @click="store.installOfficialCore"
+              :disabled="store.installingCore"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+              @click="store.refreshCoreInstallInfo"
             >
-              <Loader2 v-if="store.installingCore" class="h-3.5 w-3.5 animate-spin" />
-              <Download v-else class="h-3.5 w-3.5" />
-              {{
-                store.installingCore
-                  ? '安装校验中…'
-                  : store.coreInstallInfo?.installed
-                    ? '重新校验/更新内核'
-                    : '下载安装官方内核'
-              }}
+              <CheckCircle2 class="h-3.5 w-3.5" />
+              重新校验完整性
             </button>
             <button
               type="button"
@@ -358,7 +372,7 @@ function handleConfigCheck() {
               @click="store.installLocalCoreWithDialog"
             >
               <Upload class="h-3.5 w-3.5" />
-              手动导入内核
+              手动导入替换内核
             </button>
             <button
               type="button"

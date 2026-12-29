@@ -4,7 +4,6 @@ import { useRouter } from 'vue-router'
 import {
   ArrowDown,
   ArrowUp,
-  Download,
   Globe,
   Power,
   RefreshCw,
@@ -74,9 +73,23 @@ const modeLabels: Record<ProxyMode, string> = {
 
 const isBusy = computed(() => store.status === 'Starting' || store.status === 'Stopping')
 
-const coreMissing = computed(
-  () => store.coreInstallInfo !== null && !store.coreInstallInfo.installed,
-)
+const coreProblem = computed(() => {
+  const info = store.coreInstallInfo
+  if (!info) return null
+  if (!info.installed) {
+    return {
+      title: '内置代理内核文件缺失',
+      detail: info.integrityError ?? '未找到内置的 Mihomo 代理内核文件，请重新安装 Vectra 或在设置页手动导入内核。',
+    }
+  }
+  if (info.integrityError) {
+    return {
+      title: '代理内核完整性校验异常',
+      detail: info.integrityError,
+    }
+  }
+  return null
+})
 
 const sysProxyLabel = computed(() => {
   if (store.systemProxyActive) return '已启用'
@@ -142,37 +155,27 @@ async function handleQuickUpdateSub() {
       </button>
     </section>
 
-    <!-- Missing Core Install Prompt -->
+    <!-- Core Missing / Corrupted Warning (Bundled core is ready by default; only shown if damaged/missing) -->
     <section
-      v-if="coreMissing"
-      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-connecting)]/40 bg-[var(--status-connecting-bg)] px-5 py-3.5"
+      v-if="coreProblem"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-error)]/40 bg-[var(--status-error-bg)] px-5 py-3.5"
     >
       <div class="flex items-start gap-2.5 text-xs">
-        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-connecting)]" />
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-error)]" />
         <div>
-          <div class="font-medium text-[var(--text-primary)]">尚未安装 Mihomo 代理内核</div>
+          <div class="font-medium text-[var(--text-primary)]">{{ coreProblem.title }}</div>
           <p class="mt-0.5 text-[var(--text-secondary)]">
-            可一键下载并校验官方稳定版（{{ store.coreInstallInfo?.recommendedVersion }}），或在无法联网时前往设置页手动导入内核文件。
+            {{ coreProblem.detail }}
           </p>
         </div>
       </div>
       <div class="flex items-center gap-2">
         <button
           type="button"
-          :disabled="store.installingCore"
-          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-          @click="store.installOfficialCore"
-        >
-          <Loader2 v-if="store.installingCore" class="h-3.5 w-3.5 animate-spin" />
-          <Download v-else class="h-3.5 w-3.5" />
-          {{ store.installingCore ? '下载校验中…' : '一键安装官方内核' }}
-        </button>
-        <button
-          type="button"
-          class="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          class="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
           @click="router.push('/settings')"
         >
-          手动导入
+          前往内核设置修复
         </button>
       </div>
     </section>

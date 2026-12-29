@@ -7,10 +7,10 @@ import type {
   ConnectionStateSnapshot,
   ConnectionStatus,
   CoreInstallInfo,
-  DelayTestResult,
   LogEntry,
   PersistedSettings,
   PlatformCapabilities,
+  ProfileDelayTaskSnapshot,
   ProfileItem,
   ProxyGroup,
   ProxyMode,
@@ -23,6 +23,7 @@ import type {
 } from '@/types'
 import {
   apiAddRemoteProfile,
+  apiCancelProfileDelayTest,
   apiCheckActiveConfig,
   apiClearCoreLogs,
   apiClearOperationLogs,
@@ -39,6 +40,7 @@ import {
   apiGetCoreInstallInfo,
   apiGetCoreLogs,
   apiGetDataDir,
+  apiGetDelayTestSnapshots,
   apiGetLiveConnections,
   apiGetLiveProxyGroups,
   apiGetLiveRules,
@@ -68,8 +70,8 @@ import {
   apiSetLiveProxyMode,
   apiSetSystemProxyEnabled,
   apiSetTunModeEnabled,
-  apiTestLiveGroupDelays,
-  apiTestLiveNodeDelay,
+  apiStartProfileDelayTest,
+  apiTestProfileNodeDelay,
   apiUpdateAllProfiles,
   apiUpdateProfile,
   apiUpdateSettings,
@@ -78,6 +80,7 @@ import {
   fetchPlatformCapabilities,
   isTauriRuntime,
   onCoreLog,
+  onDelayUpdate,
   onStateChanged,
   onTrafficTick,
   pickExportFullBackupPath,
@@ -197,6 +200,7 @@ export const useVectraStore = defineStore('vectra', () => {
   })
 
   const profiles = ref<ProfileItem[]>([])
+  const delayTasksByProfile = ref<Record<string, ProfileDelayTaskSnapshot>>({})
   const proxyGroups = ref<ProxyGroup[]>([])
   const activeGroupName = ref<string>('')
   const rules = ref<RuleEntry[]>([])
@@ -219,6 +223,16 @@ export const useVectraStore = defineStore('vectra', () => {
 
   const activeProfile = computed(
     () => profiles.value.find((p) => p.isActive) ?? profiles.value[0] ?? null,
+  )
+
+  const activeProfileDelayTask = computed<ProfileDelayTaskSnapshot | null>(() => {
+    const pid = activeProfile.value?.id
+    if (!pid) return null
+    return delayTasksByProfile.value[pid] ?? null
+  })
+
+  const isTestingActiveProfile = computed(
+    () => activeProfileDelayTask.value?.status === 'running',
   )
 
   const primaryGroup = computed(() => proxyGroups.value[0] ?? null)
@@ -369,6 +383,36 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
+  function applyProfileDelayOverlay(profileId: string | null) {
+    if (!profileId) return
+    const task = delayTasksByProfile.value[profileId]
+    if (!task) return
+    proxyGroups.value.forEach((g) => {
+      g.nodes.forEach((n) => {
+        const entry = task.results[n.name]
+        if (entry) {
+          n.delayStatus = entry.status
+          n.delayMs = entry.delayMs
+          n.delayMessage = entry.message
+        }
+      })
+    })
+  }
+
+  function applyDelaySnapshot(snap: ProfileDelayTaskSnapshot) {
+    delayTasksByProfile.value = {
+      ...delayTasksByProfile.value,
+      [snap.profileId]: snap,
+    }
+    const displayedProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id ?? null
+    if (displayedProfileId && displayedProfileId === snap.profileId) {
+      applyProfileDelayOverlay(snap.profileId)
+    }
+  }
+
   async function refreshLiveProxiesAndRules() {
     if (!isTauriRuntime() || status.value !== 'Connected') return
     try {
@@ -377,34 +421,23 @@ export const useVectraStore = defineStore('vectra', () => {
         apiGetLiveRules(),
       ])
 
-      const existingDelays = new Map<
-        string,
-        { status: ProxyGroup['nodes'][number]['delayStatus']; ms: number | null; msg?: string | null }
-      >()
-      proxyGroups.value.forEach((g) => {
-        g.nodes.forEach((n) => {
-          if (n.delayStatus !== 'untested') {
-            existingDelays.set(n.name, {
-              status: n.delayStatus,
-              ms: n.delayMs,
-              msg: n.delayMessage,
-            })
-          }
-        })
-      })
+      const currentProfileId = runningProfileId.value ?? activeProfile.value?.id ?? null
+      const profileResults = currentProfileId
+        ? delayTasksByProfile.value[currentProfileId]?.results ?? {}
+        : {}
 
       proxyGroups.value = liveGroups.map((g) => ({
         name: g.name,
         type: g.groupType,
         selected: g.selected,
         nodes: g.nodes.map((n) => {
-          const prev = existingDelays.get(n.name)
+          const cached = profileResults[n.name]
           return {
             name: n.name,
             protocol: n.protocol,
-            delayStatus: prev?.status ?? 'untested',
-            delayMs: prev?.ms ?? null,
-            delayMessage: prev?.msg ?? null,
+            delayStatus: cached?.status ?? 'untested',
+            delayMs: cached?.delayMs ?? null,
+            delayMessage: cached?.message ?? null,
           }
         }),
       }))
@@ -436,16 +469,19 @@ export const useVectraStore = defineStore('vectra', () => {
         apiGetProxySelections(active.id),
       ])
 
+      const profileResults = delayTasksByProfile.value[active.id]?.results ?? {}
       const nodeMap = new Map(preview.nodes.map((n) => [n.name, n]))
       if (preview.groups.length > 0) {
         proxyGroups.value = preview.groups.map((g) => {
           const groupNodes = g.proxies.map((pName) => {
             const found = nodeMap.get(pName)
+            const cached = profileResults[pName]
             return {
               name: pName,
               protocol: found ? found.protocol : 'Group / Built-in',
-              delayStatus: 'untested' as const,
-              delayMs: null,
+              delayStatus: cached?.status ?? ('untested' as const),
+              delayMs: cached?.delayMs ?? null,
+              delayMessage: cached?.message ?? null,
             }
           })
           const saved = savedSelections[g.name]
@@ -467,12 +503,16 @@ export const useVectraStore = defineStore('vectra', () => {
             name: '全部节点',
             type: 'Selector',
             selected: saved || preview.nodes[0].name,
-            nodes: preview.nodes.map((n) => ({
-              name: n.name,
-              protocol: n.protocol,
-              delayStatus: 'untested' as const,
-              delayMs: null,
-            })),
+            nodes: preview.nodes.map((n) => {
+              const cached = profileResults[n.name]
+              return {
+                name: n.name,
+                protocol: n.protocol,
+                delayStatus: cached?.status ?? ('untested' as const),
+                delayMs: cached?.delayMs ?? null,
+                delayMessage: cached?.message ?? null,
+              }
+            }),
           },
         ]
       } else {
@@ -498,6 +538,7 @@ export const useVectraStore = defineStore('vectra', () => {
           await Promise.all([
             onStateChanged((snap) => applyStateSnapshot(snap)),
             onTrafficTick((tick) => applyTrafficPayload(tick)),
+            onDelayUpdate((snap) => applyDelaySnapshot(snap)),
             onCoreLog((entry) => {
               logs.value.push(entry)
               if (logs.value.length > 350) {
@@ -507,14 +548,21 @@ export const useVectraStore = defineStore('vectra', () => {
           ])
         }
 
-        const [loadedSettings, loadedProfiles, dataDir, connState, trafficSnap] =
+        const [loadedSettings, loadedProfiles, dataDir, connState, trafficSnap, delaySnaps] =
           await Promise.all([
             apiGetSettings(),
             apiListProfiles(),
             apiGetDataDir(),
             apiGetConnectionState(),
             apiGetTrafficSnapshot(),
+            apiGetDelayTestSnapshots().catch(() => [] as ProfileDelayTaskSnapshot[]),
           ])
+
+        const delayMap: Record<string, ProfileDelayTaskSnapshot> = {}
+        delaySnaps.forEach((s) => {
+          delayMap[s.profileId] = s
+        })
+        delayTasksByProfile.value = delayMap
 
         settings.value = {
           ...loadedSettings,
@@ -831,68 +879,68 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
-  function applyDelayResultToGroups(res: DelayTestResult) {
-    proxyGroups.value.forEach((g) => {
-      g.nodes.forEach((n) => {
-        if (n.name === res.nodeName) {
-          n.delayStatus = res.status
-          n.delayMs = res.delayMs
-          n.delayMessage = res.message
-        }
-      })
-    })
-  }
-
   async function testSingleNodeDelay(groupName: string, nodeName: string) {
-    if (!isTauriRuntime() || status.value !== 'Connected') {
-      pushToast('请先在「首页」启动代理内核，再进行真实节点延迟测试', 'info')
+    if (!isTauriRuntime()) return
+    const targetProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (!targetProfileId) {
+      pushToast('请先添加并选中一个订阅配置', 'info')
       return
     }
     const group = proxyGroups.value.find((g) => g.name === groupName)
     const node = group?.nodes.find((n) => n.name === nodeName)
     if (!node || node.delayStatus === 'testing') return
 
-    node.delayStatus = 'testing'
-    node.delayMs = null
-    node.delayMessage = null
     try {
-      const res = await apiTestLiveNodeDelay(nodeName, 5000)
-      applyDelayResultToGroups(res)
+      await apiTestProfileNodeDelay(targetProfileId, nodeName, 5000)
     } catch (err) {
-      node.delayStatus = 'error'
-      node.delayMs = null
-      node.delayMessage = extractErrorMessage(err, '测速失败')
+      pushToast(extractErrorMessage(err, '单节点测速失败'), 'warning')
     }
   }
 
   async function testGroupDelays(groupName: string) {
-    if (!isTauriRuntime() || status.value !== 'Connected') {
-      pushToast('请先在「首页」启动代理内核，再执行真实批量测速', 'info')
+    if (!isTauriRuntime()) return
+    const targetProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (!targetProfileId) {
+      pushToast('请先添加并选中一个订阅配置', 'info')
       return
     }
-    if (testingGroup.value) return
     const group = proxyGroups.value.find((g) => g.name === groupName)
     if (!group) return
 
     testingGroup.value = true
-    group.nodes.forEach((n) => {
-      n.delayStatus = 'testing'
-      n.delayMs = null
-      n.delayMessage = null
-    })
-
     try {
-      const results = await apiTestLiveGroupDelays(groupName, 5000)
-      results.forEach((r) => applyDelayResultToGroups(r))
-      const okCount = results.filter((r) => r.status === 'ok').length
-      pushToast(`测速完成：${okCount}/${results.length} 个节点可用`, 'success')
+      const nodeNames = group.nodes.map((n) => n.name)
+      const snap = await apiStartProfileDelayTest(targetProfileId, nodeNames, 5000)
+      applyDelaySnapshot(snap)
     } catch (err) {
-      pushToast(extractErrorMessage(err, '批量延迟测试失败'), 'error')
-      group.nodes.forEach((n) => {
-        if (n.delayStatus === 'testing') n.delayStatus = 'error'
-      })
+      pushToast(extractErrorMessage(err, '批量延迟测试启动失败'), 'error')
     } finally {
       testingGroup.value = false
+    }
+  }
+
+  async function retestProfileAllNodes(profileId: string) {
+    if (!isTauriRuntime()) return
+    try {
+      const snap = await apiStartProfileDelayTest(profileId, null, 5000)
+      applyDelaySnapshot(snap)
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '重新测速失败'), 'error')
+    }
+  }
+
+  async function cancelProfileDelayTest(profileId: string) {
+    if (!isTauriRuntime()) return
+    try {
+      await apiCancelProfileDelayTest(profileId)
+    } catch {
+      // ignore
     }
   }
 
@@ -981,7 +1029,12 @@ export const useVectraStore = defineStore('vectra', () => {
         await loadOfflineProfileNodes()
       }
       await refreshLogsFromBackend()
-      pushToast(`已添加订阅「${added.name}」（共 ${added.nodeCount} 个节点）`, 'success')
+      pushToast(
+        added.nodeCount > 0
+          ? `已添加订阅「${added.name}」（解析 ${added.nodeCount} 个节点），正在后台自动测速…`
+          : `已添加订阅「${added.name}」（共 ${added.nodeCount} 个节点）`,
+        'success',
+      )
       return { ok: true }
     } catch (err) {
       const message = extractErrorMessage(err, '添加订阅失败')
@@ -1008,7 +1061,12 @@ export const useVectraStore = defineStore('vectra', () => {
         await loadOfflineProfileNodes()
       }
       await refreshLogsFromBackend()
-      pushToast(`已导入本地配置「${imported.name}」（共 ${imported.nodeCount} 个节点）`, 'success')
+      pushToast(
+        imported.nodeCount > 0
+          ? `已导入本地配置「${imported.name}」（解析 ${imported.nodeCount} 个节点），正在后台自动测速…`
+          : `已导入本地配置「${imported.name}」（共 ${imported.nodeCount} 个节点）`,
+        'success',
+      )
     } catch (err) {
       pushToast(extractErrorMessage(err, '导入本地配置文件失败'), 'error')
       await refreshLogsFromBackend()
@@ -1127,6 +1185,9 @@ export const useVectraStore = defineStore('vectra', () => {
         await apiDisconnectProxy()
       }
       profiles.value = await apiDeleteProfile(id)
+      const nextMap = { ...delayTasksByProfile.value }
+      delete nextMap[id]
+      delayTasksByProfile.value = nextMap
       await Promise.all([loadOfflineProfileNodes(), refreshLogsFromBackend()])
       pushToast('已删除配置及对应本地文件', 'info')
     } catch (err) {
@@ -1297,6 +1358,9 @@ export const useVectraStore = defineStore('vectra', () => {
     traffic,
     profiles,
     activeProfile,
+    delayTasksByProfile,
+    activeProfileDelayTask,
+    isTestingActiveProfile,
     proxyGroups,
     activeGroupName,
     activeNodeName,
@@ -1325,6 +1389,8 @@ export const useVectraStore = defineStore('vectra', () => {
     selectProxy,
     testSingleNodeDelay,
     testGroupDelays,
+    retestProfileAllNodes,
+    cancelProfileDelayTest,
     refreshLiveConnections,
     closeConnection,
     closeAllConnections,

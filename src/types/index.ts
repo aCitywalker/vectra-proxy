@@ -13,7 +13,7 @@ export type LanguagePreference = 'zh-CN' | 'en-US'
 
 export type LogLevel = 'debug' | 'info' | 'warning' | 'error'
 
-export type DelayTestStatus = 'untested' | 'testing' | 'ok' | 'timeout' | 'error'
+export type DelayTestStatus = 'untested' | 'pending' | 'testing' | 'ok' | 'timeout' | 'error'
 
 export type ProfileUpdateStatus = 'idle' | 'updating' | 'success' | 'error'
 
@@ -45,6 +45,8 @@ export interface PlatformCapabilities {
 export interface CoreInstallInfo {
   installed: boolean
   integrityVerified: boolean
+  source: 'bundled' | 'user' | 'missing'
+  integrityError: string | null
   version: string | null
   rawVersionOutput: string | null
   exePath: string
@@ -183,6 +185,28 @@ export interface DelayTestResult {
   status: 'ok' | 'timeout' | 'error'
   delayMs: number | null
   message: string | null
+}
+
+export interface NodeDelayEntry {
+  nodeName: string
+  status: DelayTestStatus
+  delayMs: number | null
+  message: string | null
+  updatedAt: number
+}
+
+export interface ProfileDelayTaskSnapshot {
+  profileId: string
+  profileName: string
+  taskId: string
+  trigger: 'auto' | 'manual'
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed'
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  error: string | null
+  results: Record<string, NodeDelayEntry>
 }
 
 export interface ProxyNode {

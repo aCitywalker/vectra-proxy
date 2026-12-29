@@ -11,6 +11,8 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
+    "verify:core": "powershell -ExecutionPolicy Bypass -File scripts/prepare-bundled-core.ps1",
+    "build:installer": "pnpm verify:core && pnpm tauri build --bundles nsis",
     "tauri": "tauri"
   },
   "dependencies": {

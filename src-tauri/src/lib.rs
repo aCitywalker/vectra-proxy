@@ -55,6 +55,10 @@ impl CoreEventSink for TauriEventSink {
         }
         let _ = self.app.emit("vectra://log", log);
     }
+
+    fn emit_delay_update(&self, snapshot: &crate::core::delay_tester::ProfileDelayTaskSnapshot) {
+        let _ = self.app.emit("vectra://delay-update", snapshot);
+    }
 }
 
 /// Standalone emergency recovery CLI (`Vectra.exe --restore-proxy`):
@@ -64,7 +68,8 @@ pub fn run_cli_restore_proxy() -> Result<(), String> {
         .map(PathBuf::from)
         .map_err(|e| format!("无法读取 APPDATA 环境变量: {e}"))?;
     let root = app_data.join("app.vectra.proxy");
-    let paths = DataPaths::from_root(&root).map_err(|e| e.to_string())?;
+    let paths = DataPaths::with_bundled_core_dir(&root, DataPaths::detect_bundled_core_dir())
+        .map_err(|e| e.to_string())?;
     let db = Arc::new(Database::open(&paths.db_path).map_err(|e| e.to_string())?);
     let mgr = SystemProxyManager::new(db);
     mgr.force_restore_manual().map_err(|e| e.to_string())?;
@@ -83,7 +88,8 @@ pub fn run_cli_uninstall_cleanup() -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }
-    let paths = DataPaths::from_root(&root).map_err(|e| e.to_string())?;
+    let paths = DataPaths::with_bundled_core_dir(&root, DataPaths::detect_bundled_core_dir())
+        .map_err(|e| e.to_string())?;
     if paths.db_path.exists() {
         if let Ok(db) = Database::open(&paths.db_path) {
             let db = Arc::new(db);
@@ -128,7 +134,11 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
 
-            let paths = DataPaths::from_root(&app_data_root).map_err(|e| e.to_string())?;
+            let paths = DataPaths::with_bundled_core_dir(
+                &app_data_root,
+                DataPaths::detect_bundled_core_dir(),
+            )
+            .map_err(|e| e.to_string())?;
             let db = Arc::new(Database::open(&paths.db_path).map_err(|e| e.to_string())?);
             let secrets: Arc<dyn platform::SecretStore> = Arc::from(create_default_secret_store());
             let config_manager = Arc::new(ConfigManager::new(
@@ -262,6 +272,10 @@ pub fn run() {
             commands::core::get_live_rules,
             commands::core::get_core_logs,
             commands::core::clear_core_logs,
+            commands::core::get_delay_test_snapshots,
+            commands::core::start_profile_delay_test,
+            commands::core::test_profile_node_delay,
+            commands::core::cancel_profile_delay_test,
             commands::system::get_system_proxy_status,
             commands::system::set_system_proxy_enabled,
             commands::system::restore_system_proxy_manual,

@@ -26,6 +26,8 @@ pub const OFFICIAL_DOWNLOAD_URL: &str =
     "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-compatible-v1.19.36.zip";
 pub const OFFICIAL_ZIP_SHA256: &str =
     "db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609";
+pub const OFFICIAL_EXE_SHA256: &str =
+    "b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b";
 pub const OFFICIAL_SOURCE_URL: &str =
     "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36";
 
@@ -36,6 +38,8 @@ const MAX_CORE_DOWNLOAD_BYTES: usize = 80 * 1024 * 1024; // 80 MB guard
 pub struct CoreInstallInfo {
     pub installed: bool,
     pub integrity_verified: bool,
+    pub source: &'static str, // "bundled" | "user" | "missing"
+    pub integrity_error: Option<String>,
     pub version: Option<String>,
     pub raw_version_output: Option<String>,
     pub exe_path: String,
@@ -67,23 +71,29 @@ fn read_file_stat(path: &Path) -> Option<(u64, i64)> {
 
 fn manual_hint() -> String {
     format!(
-        "如当前网络无法自动下载，请从官方发布页 ({OFFICIAL_SOURCE_URL}) 下载 {RECOMMENDED_ASSET_NAME}，然后在设置页点击「手动导入内核」选择该 .zip 或解压后的 .exe 文件。"
+        "Vectra 安装包已默认内置经过校验的官方代理内核（{RECOMMENDED_CORE_VERSION}）。若内置内核文件意外缺失或损坏，请重新安装 Vectra，或点击「手动导入内核」导入官方 {RECOMMENDED_ASSET_NAME}。"
     )
 }
 
 /// Fast non-blocking startup check using the SQLite-persisted file fingerprint (size + mtime + SHA-256).
 /// Returns in <1ms when the verified binary is unchanged; marks `integrity_verified = false`
 /// whenever the file changed or has not yet been hashed so background/pre-connect verification runs.
+/// NEVER makes any network/GitHub request.
 pub fn inspect_installed_core_fast(db: &Database, paths: &DataPaths) -> (CoreInstallInfo, bool) {
-    let exe_path = paths.core_exe_path();
+    let (exe_path, source) = paths.resolve_core_exe_path();
     let exe_str = exe_path.to_string_lossy().to_string();
     let arch_supported = is_supported_architecture();
 
-    if !exe_path.exists() {
+    if source == "missing" || !exe_path.exists() {
         return (
             CoreInstallInfo {
                 installed: false,
                 integrity_verified: false,
+                source: "missing",
+                integrity_error: Some(
+                    "未找到代理内核文件（mihomo.exe 可能被误删），请重新安装 Vectra 或手动导入内核"
+                        .to_string(),
+                ),
                 version: None,
                 raw_version_output: None,
                 exe_path: exe_str,
@@ -103,15 +113,20 @@ pub fn inspect_installed_core_fast(db: &Database, paths: &DataPaths) -> (CoreIns
     if let (Some((file_size, modified_ms)), Ok(Some(cache))) =
         (read_file_stat(&exe_path), load_core_fingerprint(db))
     {
+        let bundled_hash_ok =
+            source != "bundled" || cache.sha256.eq_ignore_ascii_case(OFFICIAL_EXE_SHA256);
         if cache.exe_path == exe_str
             && cache.file_size == file_size
             && cache.modified_ms == modified_ms
             && !cache.sha256.is_empty()
+            && bundled_hash_ok
         {
             return (
                 CoreInstallInfo {
                     installed: true,
                     integrity_verified: true,
+                    source,
+                    integrity_error: None,
                     version: Some(cache.version),
                     raw_version_output: Some(cache.raw_version_output),
                     exe_path: exe_str,
@@ -129,11 +144,13 @@ pub fn inspect_installed_core_fast(db: &Database, paths: &DataPaths) -> (CoreIns
         }
     }
 
-    // Binary exists but fingerprint is absent or file changed -> caller must trigger async verification
+    // Binary exists but fingerprint is absent or file changed -> caller must trigger verification
     (
         CoreInstallInfo {
             installed: true,
             integrity_verified: false,
+            source,
+            integrity_error: None,
             version: None,
             raw_version_output: None,
             exe_path: exe_str,
@@ -152,6 +169,8 @@ pub fn inspect_installed_core_fast(db: &Database, paths: &DataPaths) -> (CoreIns
 
 /// Performs full integrity verification (`mihomo -v` + SHA-256 hash) when cache is missing or
 /// file stat changed, and persists the verified fingerprint into SQLite for fast subsequent boots.
+/// For Vectra's bundled managed core (`source == "bundled"`), strictly verifies SHA-256 matches
+/// the pinned `OFFICIAL_EXE_SHA256` so tampered or corrupted binaries are immediately rejected.
 pub fn verify_and_cache_core(db: &Database, paths: &DataPaths) -> AppResult<CoreInstallInfo> {
     let (fast_info, needs_reverify) = inspect_installed_core_fast(db, paths);
     if !fast_info.installed {
@@ -161,16 +180,42 @@ pub fn verify_and_cache_core(db: &Database, paths: &DataPaths) -> AppResult<Core
         return Ok(fast_info);
     }
 
-    let exe_path = paths.core_exe_path();
-    let raw_version = probe_core_version(&exe_path)?;
+    let (exe_path, source) = paths.resolve_core_exe_path();
+    let sha256 = compute_file_sha256(&exe_path)?;
+
+    if source == "bundled" && !sha256.eq_ignore_ascii_case(OFFICIAL_EXE_SHA256) {
+        let _ = clear_core_fingerprint(db);
+        return Err(AppError::with_detail(
+            "CORE_INTEGRITY_CORRUPTED",
+            "内置代理内核文件完整性校验未通过（文件可能已损坏或被篡改），请重新安装 Vectra 修复",
+            format!("expected={OFFICIAL_EXE_SHA256}, actual={sha256}"),
+        ));
+    }
+
+    let raw_version = probe_core_version(&exe_path).map_err(|e| {
+        let _ = clear_core_fingerprint(db);
+        AppError::with_detail(
+            "CORE_CORRUPTED",
+            "代理内核文件已损坏或无法执行，请重新安装 Vectra 或手动导入有效内核",
+            e.detail.unwrap_or(e.message),
+        )
+    })?;
+    if !raw_version.to_ascii_lowercase().contains("mihomo") {
+        let _ = clear_core_fingerprint(db);
+        return Err(AppError::with_detail(
+            "CORE_INVALID_BINARY",
+            "代理内核文件校验失败：可执行文件签名与预期不符",
+            raw_version,
+        ));
+    }
     let parsed_version = extract_version_token(&raw_version).ok_or_else(|| {
+        let _ = clear_core_fingerprint(db);
         AppError::with_detail(
             "CORE_INVALID_BINARY",
             "代理内核文件校验失败：无法识别版本号",
             raw_version.clone(),
         )
     })?;
-    let sha256 = compute_file_sha256(&exe_path)?;
     let (file_size, modified_ms) = read_file_stat(&exe_path).unwrap_or((0, 0));
     let exe_str = exe_path.to_string_lossy().to_string();
 
@@ -187,6 +232,8 @@ pub fn verify_and_cache_core(db: &Database, paths: &DataPaths) -> AppResult<Core
     Ok(CoreInstallInfo {
         installed: true,
         integrity_verified: true,
+        source,
+        integrity_error: None,
         version: Some(parsed_version),
         raw_version_output: Some(raw_version),
         exe_path: exe_str,
@@ -340,7 +387,9 @@ pub fn install_from_local_file(
         }
     };
 
-    let dest_exe = paths.core_exe_path();
+    // Write user-imported / manually repaired binary strictly into user data `core_dir`
+    // (never modifies read-only application install directory).
+    let dest_exe = paths.user_core_exe_path();
     if dest_exe.exists() {
         fs::remove_file(&dest_exe).map_err(|e| {
             let _ = fs::remove_file(&staging_exe);

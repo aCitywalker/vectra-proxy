@@ -14,6 +14,7 @@ import type {
   LogEntry,
   PersistedSettings,
   PlatformCapabilities,
+  ProfileDelayTaskSnapshot,
   ProfileItem,
   ProfileNodesPreview,
   RestoreProxyResponse,
@@ -268,6 +269,38 @@ export async function apiClearCoreLogs(): Promise<void> {
   return invoke<void>('clear_core_logs')
 }
 
+export async function apiGetDelayTestSnapshots(): Promise<ProfileDelayTaskSnapshot[]> {
+  return invoke<ProfileDelayTaskSnapshot[]>('get_delay_test_snapshots')
+}
+
+export async function apiStartProfileDelayTest(
+  profileId: string,
+  nodeNames?: string[] | null,
+  timeoutMs = 5000,
+): Promise<ProfileDelayTaskSnapshot> {
+  return invoke<ProfileDelayTaskSnapshot>('start_profile_delay_test', {
+    profileId,
+    nodeNames: nodeNames && nodeNames.length > 0 ? nodeNames : null,
+    timeoutMs,
+  })
+}
+
+export async function apiTestProfileNodeDelay(
+  profileId: string,
+  nodeName: string,
+  timeoutMs = 5000,
+): Promise<DelayTestResult> {
+  return invoke<DelayTestResult>('test_profile_node_delay', {
+    profileId,
+    nodeName,
+    timeoutMs,
+  })
+}
+
+export async function apiCancelProfileDelayTest(profileId: string): Promise<void> {
+  return invoke<void>('cancel_profile_delay_test', { profileId })
+}
+
 // --- Phase 4: Windows System Proxy, Autostart & TUN ---
 
 export async function apiGetSystemProxyStatus(): Promise<SystemProxyStatus> {
@@ -322,6 +355,12 @@ export async function onTrafficTick(
 
 export async function onCoreLog(handler: (payload: LogEntry) => void): Promise<UnlistenFn> {
   return listen<LogEntry>('vectra://log', (e) => handler(e.payload))
+}
+
+export async function onDelayUpdate(
+  handler: (payload: ProfileDelayTaskSnapshot) => void,
+): Promise<UnlistenFn> {
+  return listen<ProfileDelayTaskSnapshot>('vectra://delay-update', (e) => handler(e.payload))
 }
 
 // --- Native File Dialogs ---

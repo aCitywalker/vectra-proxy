@@ -23,9 +23,9 @@ Vectra integrates or references independent third-party components under their o
 - **Extracted Binary SHA-256**: `b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b`
 - **Upstream Repository & Corresponding Source Code**: https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36
 - **Distribution Notice**:
-  - Vectra's MIT Windows installer (`Vectra-0.1.0-x64-setup.exe`) does NOT embed or statically link the GPL binary; users download the unmodified official release on demand (SHA-256 verified) or import it manually into `%APPDATA%\app.vectra.proxy\core\mihomo.exe`.
-  - Full GPL-3.0 license text is included in both the repository and the Windows installation directory.
-  - Users can obtain the exact corresponding source code from the upstream release tag above, and Vectra imposes no technical restriction preventing users from replacing the external core binary.
+  - Vectra's Windows installer (`Vectra-0.1.0-x64-setup.exe`) bundles the unmodified official upstream `Mihomo v1.19.36` Windows `amd64` executable as a strictly separate, independent external binary deployed to `<INSTALL_DIR>\core\mihomo.exe` (aggregate distribution under GPL-3.0 Section 5; zero GPL source code is copied into or linked with Vectra's MIT-licensed modules).
+  - Full GPL-3.0 license text is included both in this repository (`licenses/GPL-3.0.txt`) and in every installed copy (`<INSTALL_DIR>\licenses\MIHOMO-GPL-3.0.txt`).
+  - Users can obtain the exact corresponding source code from the upstream release tag (`https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36`), and Vectra imposes no technical restriction preventing users from replacing the external core binary via Settings → Core Maintenance.
 - **Naming Notice**: Vectra is an independent project and is not affiliated with or endorsed by MetaCubeX. In accordance with upstream downstream naming guidelines, Vectra's brand, repository (`vectra-proxy`), installer (`Vectra-0.1.0-x64-setup.exe`), and virtual adapter (`Vectra`) do not contain the upstream core's name.
 
 ---

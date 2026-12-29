@@ -1,4 +1,7 @@
 use crate::config::manager::ConfigManager;
+use crate::core::delay_tester::{
+    DelayEventCallback, DelayTestManager, LiveApiLookup, ProfileDelayTaskSnapshot,
+};
 use crate::core::sysproxy_mgr::{RestoreOutcome, SystemProxyManager, SystemProxyStatus};
 use crate::database::logs_repo;
 use crate::database::runtime_state_repo::{
@@ -130,6 +133,7 @@ pub trait CoreEventSink: Send + Sync {
     fn emit_state(&self, state: &ConnectionStateSnapshot);
     fn emit_traffic(&self, traffic: &TrafficEventPayload);
     fn emit_log(&self, log: &CoreLogLine);
+    fn emit_delay_update(&self, _snapshot: &ProfileDelayTaskSnapshot) {}
 }
 
 pub struct NoopEventSink;
@@ -158,10 +162,11 @@ pub struct ProxyCore {
     config_mgr: Arc<ConfigManager>,
     process_mgr: Arc<MihomoProcessManager>,
     sysproxy_mgr: Arc<SystemProxyManager>,
+    delay_tester: Arc<DelayTestManager>,
     sink: Arc<dyn CoreEventSink>,
     state: Arc<Mutex<ConnectionStateSnapshot>>,
     session_traffic: Arc<Mutex<(u64, u64)>>,
-    session: AsyncMutex<Option<ActiveSession>>,
+    session: Arc<AsyncMutex<Option<ActiveSession>>>,
     op_lock: AsyncMutex<()>,
 }
 
@@ -233,6 +238,26 @@ impl ProxyCore {
             recovery_notice,
         };
 
+        let session = Arc::new(AsyncMutex::new(None::<ActiveSession>));
+        let sink_for_delay = Arc::clone(&sink);
+        let delay_cb: DelayEventCallback = Arc::new(move |snap| {
+            sink_for_delay.emit_delay_update(snap);
+        });
+        let session_for_delay = Arc::clone(&session);
+        let lookup_live_api: LiveApiLookup = Arc::new(move |profile_id: &str| {
+            let sess = Arc::clone(&session_for_delay);
+            let pid = profile_id.to_string();
+            Box::pin(async move {
+                let guard = sess.lock().await;
+                guard
+                    .as_ref()
+                    .filter(|s| s.profile_id == pid)
+                    .map(|s| s.api.clone())
+            })
+        });
+        let delay_tester =
+            DelayTestManager::new(Arc::clone(&db), paths.clone(), delay_cb, lookup_live_api);
+
         let core = Arc::new(Self {
             db,
             paths,
@@ -240,10 +265,11 @@ impl ProxyCore {
             config_mgr,
             process_mgr,
             sysproxy_mgr,
+            delay_tester,
             sink,
             state: Arc::new(Mutex::new(initial_state)),
             session_traffic: Arc::new(Mutex::new((0, 0))),
-            session: AsyncMutex::new(None),
+            session,
             op_lock: AsyncMutex::new(()),
         });
 
@@ -276,8 +302,15 @@ impl ProxyCore {
 
     pub fn get_core_install_info(&self) -> CoreInstallInfo {
         // Full verified lookup when user explicitly opens Settings / checks core info
-        verify_and_cache_core(&self.db, &self.paths)
-            .unwrap_or_else(|_| inspect_installed_core_fast(&self.db, &self.paths).0)
+        match verify_and_cache_core(&self.db, &self.paths) {
+            Ok(info) => info,
+            Err(err) => {
+                let mut fallback = inspect_installed_core_fast(&self.db, &self.paths).0;
+                fallback.integrity_verified = false;
+                fallback.integrity_error = Some(err.message);
+                fallback
+            }
+        }
     }
 
     pub async fn install_official_core(&self) -> AppResult<CoreInstallInfo> {
@@ -527,11 +560,19 @@ impl ProxyCore {
         }
 
         // 1. Verify Mihomo binary integrity (fast cache hit if unchanged; full SHA-256 if changed)
-        let core_info = verify_and_cache_core(&self.db, &self.paths)?;
+        let core_info = match verify_and_cache_core(&self.db, &self.paths) {
+            Ok(info) => info,
+            Err(e) => {
+                self.set_error(&e.message);
+                return Err(e);
+            }
+        };
         if !core_info.installed || !core_info.integrity_verified {
             let err = AppError::new(
                 "CORE_NOT_INSTALLED",
-                "尚未安装 Mihomo 代理内核，请先在「设置 → 内核设置」点击一键安装或手动导入内核",
+                core_info.integrity_error.unwrap_or_else(|| {
+                    "未找到可用的内置代理内核（mihomo.exe 可能缺失或损坏），请重新安装 Vectra 或在设置页手动导入内核".to_string()
+                }),
             );
             self.set_error(&err.message);
             return Err(err);
@@ -924,14 +965,62 @@ impl ProxyCore {
         self.connect_inner().await
     }
 
-    /// Synchronous shutdown hook invoked on app exit: restores owned system proxy AND stops Mihomo.
+    /// Synchronous shutdown hook invoked on app exit: cancels delay tests, restores owned system
+    /// proxy, and stops Mihomo (including any ephemeral probe process).
     pub fn shutdown_sync(&self) {
+        self.delay_tester.shutdown_sync();
         let _ = self.sysproxy_mgr.disable_if_owned();
         let (session_up, session_down) = *self.session_traffic.lock().unwrap();
         if session_up > 0 || session_down > 0 {
             let _ = add_history_traffic(&self.db, session_up, session_down);
         }
         self.process_mgr.stop_blocking();
+    }
+
+    // --- Unified Auto & Manual Delay Testing (Decoupled from Formal Proxy Connection) ---
+
+    pub fn schedule_auto_delay_test(
+        &self,
+        profile_id: &str,
+    ) -> AppResult<Option<ProfileDelayTaskSnapshot>> {
+        self.delay_tester.schedule_auto_test(profile_id, 5000)
+    }
+
+    pub fn start_profile_delay_test(
+        &self,
+        profile_id: &str,
+        node_names: Option<Vec<String>>,
+        timeout_ms: u32,
+    ) -> AppResult<ProfileDelayTaskSnapshot> {
+        self.delay_tester
+            .start_manual_batch_test(profile_id, node_names, timeout_ms)
+    }
+
+    pub async fn test_profile_node_delay(
+        &self,
+        profile_id: &str,
+        node_name: &str,
+        timeout_ms: u32,
+    ) -> AppResult<DelayTestResult> {
+        self.delay_tester
+            .test_single_node(profile_id, node_name, timeout_ms)
+            .await
+    }
+
+    pub fn get_delay_test_snapshots(&self) -> Vec<ProfileDelayTaskSnapshot> {
+        self.delay_tester.list_snapshots()
+    }
+
+    pub fn get_profile_delay_snapshot(&self, profile_id: &str) -> Option<ProfileDelayTaskSnapshot> {
+        self.delay_tester.get_snapshot(profile_id)
+    }
+
+    pub fn cancel_profile_delay_test(&self, profile_id: &str) {
+        self.delay_tester.cancel_profile_task(profile_id);
+    }
+
+    pub fn remove_profile_delay_state(&self, profile_id: &str) {
+        self.delay_tester.cancel_and_remove_profile(profile_id);
     }
 
     // --- Live Proxy Control Methods ---

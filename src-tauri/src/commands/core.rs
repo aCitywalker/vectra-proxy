@@ -1,3 +1,4 @@
+use crate::core::delay_tester::ProfileDelayTaskSnapshot;
 use crate::core::proxy_core::{
     ConnectionStateSnapshot, LiveConnectionsSnapshot, LiveProxyGroup, LiveRuleItem, ProxyCore,
     TrafficEventPayload,
@@ -136,4 +137,35 @@ pub fn get_core_logs(core: State<'_, Arc<ProxyCore>>) -> Vec<CoreLogLine> {
 #[tauri::command]
 pub fn clear_core_logs(core: State<'_, Arc<ProxyCore>>) {
     core.clear_core_logs()
+}
+
+#[tauri::command]
+pub fn get_delay_test_snapshots(core: State<'_, Arc<ProxyCore>>) -> Vec<ProfileDelayTaskSnapshot> {
+    core.get_delay_test_snapshots()
+}
+
+#[tauri::command]
+pub fn start_profile_delay_test(
+    core: State<'_, Arc<ProxyCore>>,
+    profile_id: String,
+    node_names: Option<Vec<String>>,
+    timeout_ms: Option<u32>,
+) -> AppResult<ProfileDelayTaskSnapshot> {
+    core.start_profile_delay_test(&profile_id, node_names, timeout_ms.unwrap_or(5000))
+}
+
+#[tauri::command]
+pub async fn test_profile_node_delay(
+    core: State<'_, Arc<ProxyCore>>,
+    profile_id: String,
+    node_name: String,
+    timeout_ms: Option<u32>,
+) -> AppResult<DelayTestResult> {
+    core.test_profile_node_delay(&profile_id, &node_name, timeout_ms.unwrap_or(5000))
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_profile_delay_test(core: State<'_, Arc<ProxyCore>>, profile_id: String) {
+    core.cancel_profile_delay_test(&profile_id);
 }

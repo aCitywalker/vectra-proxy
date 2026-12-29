@@ -16,7 +16,8 @@ use std::sync::{Mutex, MutexGuard};
 /// - `db_path`: User settings, profile metadata, selections, runtime recovery state (SQLite)
 /// - `profiles_dir`: Read-only archived raw subscription YAML files (`<id>.yaml`)
 /// - `runtime_dir`: Synthesized proxy-core runtime configs (`runtime.yaml`, never overwrites `profiles_dir`)
-/// - `core_dir`: Independent external proxy core executable (`mihomo.exe`) & metadata
+/// - `core_dir`: User-data core directory (custom/manual core overrides & Wintun driver)
+/// - `bundled_core_dir`: Application install directory (`<INSTALL_DIR>\core`), strictly separated from user data
 /// - `logs_dir`: Redacted rotating application & core logs
 #[derive(Debug, Clone)]
 pub struct DataPaths {
@@ -25,11 +26,19 @@ pub struct DataPaths {
     pub profiles_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub core_dir: PathBuf,
+    pub bundled_core_dir: Option<PathBuf>,
     pub logs_dir: PathBuf,
 }
 
 impl DataPaths {
     pub fn from_root(root: impl AsRef<Path>) -> AppResult<Self> {
+        Self::with_bundled_core_dir(root, None)
+    }
+
+    pub fn with_bundled_core_dir(
+        root: impl AsRef<Path>,
+        bundled_core_dir: Option<PathBuf>,
+    ) -> AppResult<Self> {
         let root = root.as_ref().to_path_buf();
         let profiles_dir = root.join("profiles");
         let runtime_dir = root.join("runtime");
@@ -49,23 +58,85 @@ impl DataPaths {
             profiles_dir,
             runtime_dir,
             core_dir,
+            bundled_core_dir,
             logs_dir,
         })
+    }
+
+    /// Discovers the application-managed bundled core directory next to the running executable
+    /// (`<INSTALL_DIR>\core`, or dev `src-tauri/resources/core` fallback during `cargo/tauri dev`).
+    pub fn detect_bundled_core_dir() -> Option<PathBuf> {
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let beside_exe = exe_dir.join("core");
+        if beside_exe.exists() {
+            return Some(beside_exe);
+        }
+        // Development tree fallback (`target/debug/vectra.exe` -> `src-tauri/resources/core`)
+        let dev_res = exe_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("resources").join("core"));
+        if let Some(ref d) = dev_res {
+            if d.exists() {
+                return Some(d.clone());
+            }
+        }
+        Some(beside_exe)
     }
 
     pub fn profile_yaml_path(&self, file_name: &str) -> PathBuf {
         self.profiles_dir.join(file_name)
     }
 
-    pub fn core_exe_path(&self) -> PathBuf {
+    fn core_binary_name() -> &'static str {
         #[cfg(target_os = "windows")]
         {
-            self.core_dir.join("mihomo.exe")
+            "mihomo.exe"
         }
         #[cfg(not(target_os = "windows"))]
         {
-            self.core_dir.join("mihomo")
+            "mihomo"
         }
+    }
+
+    pub fn user_core_exe_path(&self) -> PathBuf {
+        self.core_dir.join(Self::core_binary_name())
+    }
+
+    pub fn bundled_core_exe_path(&self) -> Option<PathBuf> {
+        self.bundled_core_dir
+            .as_ref()
+            .map(|d| d.join(Self::core_binary_name()))
+    }
+
+    /// Resolves the active proxy core executable path and its source classification:
+    /// 1. User-imported override in `%APPDATA%\app.vectra.proxy\core\mihomo.exe` (only if explicitly installed by user)
+    ///    WAIT: bundled install-dir core is the primary managed default!
+    ///    Specifically:
+    ///    - If `<INSTALL_DIR>\core\mihomo.exe` exists -> `"bundled"` (primary managed core)
+    ///    - Else if `%APPDATA%\app.vectra.proxy\core\mihomo.exe` exists -> `"user"` (fallback/manual import)
+    ///    - Else -> `"missing"` (points to bundled path when configured, else user path)
+    pub fn resolve_core_exe_path(&self) -> (PathBuf, &'static str) {
+        if let Some(bundled) = self.bundled_core_exe_path() {
+            if bundled.exists() {
+                return (bundled, "bundled");
+            }
+            let user_exe = self.user_core_exe_path();
+            if user_exe.exists() {
+                return (user_exe, "user");
+            }
+            return (bundled, "missing");
+        }
+        let user_exe = self.user_core_exe_path();
+        if user_exe.exists() {
+            (user_exe, "user")
+        } else {
+            (user_exe, "missing")
+        }
+    }
+
+    pub fn core_exe_path(&self) -> PathBuf {
+        self.resolve_core_exe_path().0
     }
 }
 

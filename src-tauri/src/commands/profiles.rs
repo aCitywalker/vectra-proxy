@@ -26,7 +26,7 @@ pub async fn add_remote_profile(
 }
 
 #[tauri::command]
-pub fn import_local_profile(
+pub async fn import_local_profile(
     mgr: State<'_, Arc<ConfigManager>>,
     core: State<'_, Arc<ProxyCore>>,
     name: String,

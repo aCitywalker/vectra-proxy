@@ -146,7 +146,7 @@ pub fn get_delay_test_snapshots(core: State<'_, Arc<ProxyCore>>) -> Vec<ProfileD
 }
 
 #[tauri::command]
-pub fn start_profile_delay_test(
+pub async fn start_profile_delay_test(
     core: State<'_, Arc<ProxyCore>>,
     profile_id: String,
     node_names: Option<Vec<String>>,

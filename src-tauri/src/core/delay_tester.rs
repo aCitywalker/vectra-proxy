@@ -652,7 +652,7 @@ impl DelayTestManager {
             timeout_ms
         };
 
-        tokio::spawn(async move {
+        let fut = async move {
             mgr.run_batch_task_worker(
                 pid_clone,
                 pname_clone,
@@ -663,7 +663,15 @@ impl DelayTestManager {
                 cancel_rx,
             )
             .await;
-        });
+        };
+
+        // Defense-in-depth: works both inside a Tokio runtime (tests / async commands) AND
+        // from synchronous threads (Tauri's global async_runtime), preventing any "no reactor" panic!
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            tauri::async_runtime::spawn(fut);
+        }
 
         Ok(initial_snap)
     }

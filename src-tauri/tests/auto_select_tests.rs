@@ -535,3 +535,49 @@ rules:
     );
     assert_eq!(restored_sel.manual_node.as_deref(), Some("SharedNode"));
 }
+
+/// Regression test: calling `start_profile_delay_test` from a SYNCHRONOUS non-Tokio thread
+/// MUST NOT panic with "there is no reactor running" (uses `tauri::async_runtime::spawn` fallback).
+#[test]
+fn test_start_profile_delay_test_from_sync_thread_never_panics() {
+    let tmp = TempDir::new("sync-spawn");
+    let paths = DataPaths::from_root(&tmp.path).unwrap();
+    let db = Arc::new(Database::open(&paths.db_path).unwrap());
+    let secrets: Arc<dyn vectra_lib::platform::SecretStore> =
+        Arc::from(create_default_secret_store());
+    let cfg = Arc::new(ConfigManager::new(
+        Arc::clone(&db),
+        paths.clone(),
+        Arc::clone(&secrets),
+        SubscriptionDownloader::default(),
+    ));
+    let reg_guard = IsolatedRegKey::new("sync_spawn");
+    let sysproxy_mgr = Arc::new(SystemProxyManager::with_registry(
+        Arc::clone(&db),
+        reg_guard.proxy(),
+    ));
+    let yaml_path = tmp.path.join("sync.yaml");
+    fs::write(
+        &yaml_path,
+        "proxies:\n  - name: SyncNode\n    type: http\n    server: 127.0.0.1\n    port: 7890\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - SyncNode\nrules:\n  - MATCH,Proxy\n",
+    )
+    .unwrap();
+    let profile = cfg.import_local_profile("同步线程测试", &yaml_path).unwrap();
+
+    let core = ProxyCore::with_sysproxy_manager(
+        db,
+        paths,
+        secrets,
+        cfg,
+        sysproxy_mgr,
+        Arc::new(NoopEventSink),
+    );
+
+    // Must succeed cleanly from a plain non-Tokio thread without panicking!
+    let snap = core
+        .start_profile_delay_test(&profile.id, None, 2000)
+        .expect("start_profile_delay_test from sync thread must not panic");
+    assert_eq!(snap.status, "running");
+    assert_eq!(snap.total, 1);
+    core.shutdown_sync();
+}

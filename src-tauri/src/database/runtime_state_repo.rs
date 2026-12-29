@@ -13,6 +13,7 @@ const KEY_HISTORY_TRAFFIC: &str = "history_traffic_totals";
 const KEY_CORE_FINGERPRINT: &str = "core_binary_fingerprint";
 const KEY_SYSPROXY_BACKUP: &str = "system_proxy_backup";
 const KEY_SELECTION_MODES: &str = "profile_selection_modes";
+const KEY_AUTO_UPDATE_META: &str = "subscription_auto_update_meta";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,6 +246,32 @@ pub fn remove_profile_selection_mode(db: &Database, profile_id: &str) -> AppResu
         set_raw(db, KEY_SELECTION_MODES, &json)?;
     }
     Ok(())
+}
+
+/// Persisted metadata for the subscription auto-update scheduler.
+/// `last_auto_update_at` stays `None` until an automatic update actually completes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAutoUpdateMeta {
+    pub last_auto_update_at: Option<i64>,
+    #[serde(default)]
+    pub last_succeeded: usize,
+    #[serde(default)]
+    pub last_failed: usize,
+}
+
+pub fn load_auto_update_meta(db: &Database) -> AppResult<PersistedAutoUpdateMeta> {
+    match get_raw(db, KEY_AUTO_UPDATE_META)? {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(PersistedAutoUpdateMeta::default()),
+    }
+}
+
+pub fn save_auto_update_meta(db: &Database, meta: &PersistedAutoUpdateMeta) -> AppResult<()> {
+    let json = serde_json::to_string(meta).map_err(|e| {
+        AppError::with_detail("STATE_SERIALIZE_FAILED", "序列化自动更新状态失败", e.to_string())
+    })?;
+    set_raw(db, KEY_AUTO_UPDATE_META, &json)
 }
 
 pub fn clear_sysproxy_backup(db: &Database) -> AppResult<()> {

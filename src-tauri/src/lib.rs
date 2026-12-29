@@ -11,6 +11,9 @@ use crate::config::manager::ConfigManager;
 use crate::core::proxy_core::{
     ConnectionStateSnapshot, CoreEventSink, ProxyCore, TrafficEventPayload,
 };
+use crate::core::sub_updater::{
+    AutoUpdateStatusSnapshot, ProfileUpdateEvent, SubUpdateEventSink, SubscriptionUpdateScheduler,
+};
 use crate::core::sysproxy_mgr::SystemProxyManager;
 use crate::database::{DataPaths, Database};
 use crate::platform::create_default_secret_store;
@@ -65,6 +68,20 @@ impl CoreEventSink for TauriEventSink {
         snapshot: &crate::core::auto_selector::ProfileSelectionSnapshot,
     ) {
         let _ = self.app.emit("vectra://selection-changed", snapshot);
+    }
+}
+
+struct TauriSubUpdateEventSink {
+    app: AppHandle,
+}
+
+impl SubUpdateEventSink for TauriSubUpdateEventSink {
+    fn emit_profile_update(&self, event: &ProfileUpdateEvent) {
+        let _ = self.app.emit("vectra://profile-update", event);
+    }
+
+    fn emit_auto_update_status(&self, status: &AutoUpdateStatusSnapshot) {
+        let _ = self.app.emit("vectra://auto-update-status", status);
     }
 }
 
@@ -167,12 +184,23 @@ pub fn run() {
             });
 
             let proxy_core = ProxyCore::new(
-                db,
+                Arc::clone(&db),
                 paths,
                 secrets,
                 Arc::clone(&config_manager),
                 sink,
             );
+
+            let sub_update_sink: Arc<dyn SubUpdateEventSink> = Arc::new(TauriSubUpdateEventSink {
+                app: app.handle().clone(),
+            });
+            let sub_scheduler = SubscriptionUpdateScheduler::new(
+                Arc::clone(&db),
+                Arc::clone(&config_manager),
+                Arc::clone(&proxy_core),
+                sub_update_sink,
+            );
+            sub_scheduler.start();
 
             // Set up Windows System Tray
             #[cfg(target_os = "windows")]
@@ -196,6 +224,7 @@ pub fn run() {
 
             app.manage(config_manager);
             app.manage(proxy_core);
+            app.manage(sub_scheduler);
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -249,6 +278,7 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::update_settings,
             commands::settings::reset_settings,
+            commands::settings::get_auto_update_status,
             commands::settings::export_settings_file,
             commands::settings::import_settings_file,
             commands::settings::export_full_backup_file,
@@ -301,6 +331,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(scheduler) = app_handle.try_state::<Arc<SubscriptionUpdateScheduler>>() {
+                scheduler.shutdown_sync();
+            }
             if let Some(core) = app_handle.try_state::<Arc<ProxyCore>>() {
                 core.shutdown_sync();
             }

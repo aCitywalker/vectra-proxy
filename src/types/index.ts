@@ -26,7 +26,7 @@ export type LogLevel = 'debug' | 'info' | 'warning' | 'error'
 
 export type DelayTestStatus = 'untested' | 'pending' | 'testing' | 'ok' | 'timeout' | 'error'
 
-export type ProfileUpdateStatus = 'idle' | 'updating' | 'success' | 'error'
+export type ProfileUpdateStatus = 'idle' | 'updating' | 'success' | 'failed' | 'error'
 
 export interface AppErrorPayload {
   code: string
@@ -145,7 +145,32 @@ export interface ProfileItem {
   status: ProfileUpdateStatus
   lastError: string | null
   updatedAt: number
+  lastAttemptAt?: number | null
   createdAt?: number
+}
+
+export interface AutoUpdateStatusSnapshot {
+  enabled: boolean
+  intervalHours: number
+  onStart: boolean
+  isRunning: boolean
+  updatingProfileIds: string[]
+  lastAutoUpdateAt: number | null
+  nextScheduledAt: number | null
+  lastSucceeded: number
+  lastFailed: number
+}
+
+export interface ProfileUpdateEvent {
+  profileId: string
+  profileName: string
+  status: 'idle' | 'updating' | 'success' | 'failed'
+  trigger: 'manual' | 'startup' | 'scheduled'
+  error: string | null
+  updatedAt: number | null
+  lastAttemptAt: number | null
+  nodeCount: number | null
+  runningConfigPendingReload: boolean
 }
 
 export interface BatchUpdateItemResult {
@@ -297,6 +322,9 @@ export interface PersistedSettings {
   socksPort: number
   proxyMode: ProxyMode
   logLevel: LogLevel
+  autoUpdateEnabled: boolean
+  autoUpdateIntervalHours: number
+  autoUpdateOnStart: boolean
 }
 
 export interface BackupImportSummary {

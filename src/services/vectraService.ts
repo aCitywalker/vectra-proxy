@@ -4,6 +4,7 @@ import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plug
 import type {
   AppErrorPayload,
   AppMeta,
+  AutoUpdateStatusSnapshot,
   BackupImportSummary,
   BatchUpdateSummary,
   ConnectionStateSnapshot,
@@ -18,6 +19,7 @@ import type {
   ProfileItem,
   ProfileNodesPreview,
   ProfileSelectionSnapshot,
+  ProfileUpdateEvent,
   RestoreProxyResponse,
   RuleEntry,
   SelectionMode,
@@ -133,6 +135,10 @@ export async function apiUpdateSettings(settings: PersistedSettings): Promise<Pe
 
 export async function apiResetSettings(): Promise<PersistedSettings> {
   return invoke<PersistedSettings>('reset_settings')
+}
+
+export async function apiGetAutoUpdateStatus(): Promise<AutoUpdateStatusSnapshot> {
+  return invoke<AutoUpdateStatusSnapshot>('get_auto_update_status')
 }
 
 export async function apiExportSettingsFile(destPath: string): Promise<void> {
@@ -384,6 +390,18 @@ export async function onSelectionChanged(
   handler: (payload: ProfileSelectionSnapshot) => void,
 ): Promise<UnlistenFn> {
   return listen<ProfileSelectionSnapshot>('vectra://selection-changed', (e) => handler(e.payload))
+}
+
+export async function onProfileUpdate(
+  handler: (payload: ProfileUpdateEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ProfileUpdateEvent>('vectra://profile-update', (e) => handler(e.payload))
+}
+
+export async function onAutoUpdateStatus(
+  handler: (payload: AutoUpdateStatusSnapshot) => void,
+): Promise<UnlistenFn> {
+  return listen<AutoUpdateStatusSnapshot>('vectra://auto-update-status', (e) => handler(e.payload))
 }
 
 // --- Native File Dialogs ---

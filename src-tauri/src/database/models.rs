@@ -32,6 +32,7 @@ pub struct ProfileRecord {
     pub status: String,
     pub last_error: Option<String>,
     pub updated_at: i64,
+    pub last_attempt_at: Option<i64>,
     pub created_at: i64,
 }
 
@@ -49,6 +50,7 @@ pub struct ProfileDto {
     pub status: String,
     pub last_error: Option<String>,
     pub updated_at: i64,
+    pub last_attempt_at: Option<i64>,
     pub created_at: i64,
 }
 
@@ -65,6 +67,7 @@ impl From<&ProfileRecord> for ProfileDto {
             status: r.status.clone(),
             last_error: r.last_error.clone(),
             updated_at: r.updated_at,
+            last_attempt_at: r.last_attempt_at,
             created_at: r.created_at,
         }
     }
@@ -77,6 +80,18 @@ pub struct ProfileNodesPreview {
     pub profile_id: String,
     pub nodes: Vec<ParsedProxyNode>,
     pub groups: Vec<ParsedProxyGroup>,
+}
+
+fn default_auto_update_enabled() -> bool {
+    true
+}
+
+fn default_auto_update_interval_hours() -> u32 {
+    6
+}
+
+fn default_auto_update_on_start() -> bool {
+    true
 }
 
 /// Persistent user application settings (strictly separated from raw subscription YAML
@@ -97,6 +112,12 @@ pub struct AppSettings {
     pub socks_port: u16,
     pub proxy_mode: String,
     pub log_level: String,
+    #[serde(default = "default_auto_update_enabled")]
+    pub auto_update_enabled: bool,
+    #[serde(default = "default_auto_update_interval_hours")]
+    pub auto_update_interval_hours: u32,
+    #[serde(default = "default_auto_update_on_start")]
+    pub auto_update_on_start: bool,
 }
 
 impl Default for AppSettings {
@@ -115,6 +136,9 @@ impl Default for AppSettings {
             socks_port: 7899,
             proxy_mode: "rule".to_string(),
             log_level: "info".to_string(),
+            auto_update_enabled: true,
+            auto_update_interval_hours: 6,
+            auto_update_on_start: true,
         }
     }
 }
@@ -135,6 +159,9 @@ impl AppSettings {
         }
         if !matches!(self.log_level.as_str(), "debug" | "info" | "warning" | "error") {
             return Err("不支持的日志等级".to_string());
+        }
+        if !matches!(self.auto_update_interval_hours, 1 | 3 | 6 | 12 | 24) {
+            return Err("自动更新间隔仅支持 1、3、6、12 或 24 小时".to_string());
         }
         Ok(())
     }

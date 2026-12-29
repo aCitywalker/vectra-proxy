@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { formatBytes, formatDuration, formatSpeed, maskSubscriptionUrl } from '../format'
+import {
+  formatBytes,
+  formatDuration,
+  formatLocalDateTime,
+  formatSpeed,
+  maskSubscriptionUrl,
+} from '../format'
 
 describe('format utilities', () => {
   it('formats byte sizes across units accurately', () => {
@@ -28,5 +34,13 @@ describe('format utilities', () => {
     expect(maskSubscriptionUrl('https://sub.example.com/plain.yaml')).toBe(
       'https://sub.example.com/plain.yaml',
     )
+  })
+
+  it('formats local date-times and preserves explicit empty placeholders', () => {
+    expect(formatLocalDateTime(null, '尚未更新')).toBe('尚未更新')
+    expect(formatLocalDateTime(undefined, '未计划')).toBe('未计划')
+    expect(formatLocalDateTime(0, '尚未更新')).toBe('尚未更新')
+    const sample = new Date(2026, 5, 15, 8, 5, 9).getTime()
+    expect(formatLocalDateTime(sample)).toBe('2026-06-15 08:05:09')
   })
 })

@@ -11,9 +11,45 @@ import {
 } from 'lucide-vue-next'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import { useVectraStore } from '@/stores/useVectraStore'
+import { formatLocalDateTime } from '@/utils/format'
 import type { LogLevel, ThemePreference } from '@/types'
 
 const store = useVectraStore()
+
+const AUTO_UPDATE_INTERVAL_OPTIONS = [
+  { value: 1, label: '每 1 小时' },
+  { value: 3, label: '每 3 小时' },
+  { value: 6, label: '每 6 小时（默认）' },
+  { value: 12, label: '每 12 小时' },
+  { value: 24, label: '每 24 小时' },
+]
+
+async function onToggleAutoUpdate(value: boolean) {
+  store.settings.autoUpdateEnabled = value
+  const ok = await store.persistSettings(true)
+  if (ok) {
+    store.pushToast(value ? '已开启订阅自动更新' : '已关闭订阅自动更新（仍可手动更新）', 'info')
+  }
+}
+
+async function onAutoUpdateIntervalChange(event: Event) {
+  store.settings.autoUpdateIntervalHours = Number((event.target as HTMLSelectElement).value)
+  const ok = await store.persistSettings(true)
+  if (ok) {
+    store.pushToast(`自动更新间隔已调整为每 ${store.settings.autoUpdateIntervalHours} 小时`, 'success')
+  }
+}
+
+async function onToggleAutoUpdateOnStart(value: boolean) {
+  store.settings.autoUpdateOnStart = value
+  const ok = await store.persistSettings(true)
+  if (ok) {
+    store.pushToast(
+      value ? '已开启启动应用时自动检查订阅' : '已关闭启动应用时自动检查订阅',
+      'info',
+    )
+  }
+}
 
 async function onThemeChange(theme: ThemePreference) {
   await store.applyTheme(theme)
@@ -151,6 +187,102 @@ function handleConfigCheck() {
             :model-value="store.settings.closeToTray"
             @update:model-value="(v) => onToggleGeneralSetting('closeToTray', v)"
           />
+        </div>
+      </div>
+    </section>
+
+    <!-- 1.5 Subscription Auto-Update Settings -->
+    <section class="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div class="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3">
+        <span class="text-xs font-semibold text-[var(--text-secondary)]">订阅更新</span>
+        <span
+          class="rounded px-1.5 py-0.5 text-[11px]"
+          :class="
+            store.autoUpdateStatus.isRunning
+              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+              : store.settings.autoUpdateEnabled
+                ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+          "
+        >
+          {{
+            store.autoUpdateStatus.isRunning
+              ? '正在后台更新…'
+              : store.settings.autoUpdateEnabled
+                ? '自动更新已开启'
+                : '自动更新已关闭'
+          }}
+        </span>
+      </div>
+
+      <div class="divide-y divide-[var(--border-subtle)]">
+        <div class="flex items-center justify-between px-5 py-3.5">
+          <div>
+            <div class="text-sm text-[var(--text-primary)]">自动更新订阅</div>
+            <div class="text-xs text-[var(--text-muted)]">
+              关闭后将停止定时与启动时自动检查，但仍可随时手动更新订阅；更新失败时自动保留旧配置且不中断当前代理
+            </div>
+          </div>
+          <ToggleSwitch
+            :model-value="store.settings.autoUpdateEnabled"
+            @update:model-value="onToggleAutoUpdate"
+          />
+        </div>
+
+        <div class="flex items-center justify-between px-5 py-3.5">
+          <div>
+            <div class="text-sm text-[var(--text-primary)]">自动更新间隔</div>
+            <div class="text-xs text-[var(--text-muted)]">
+              修改后立即重新计算下次计划更新时间，不会创建重复后台任务
+            </div>
+          </div>
+          <select
+            :value="store.settings.autoUpdateIntervalHours"
+            :disabled="!store.settings.autoUpdateEnabled"
+            class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+            @change="onAutoUpdateIntervalChange"
+          >
+            <option
+              v-for="opt in AUTO_UPDATE_INTERVAL_OPTIONS"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+        </div>
+
+        <div class="flex items-center justify-between px-5 py-3.5">
+          <div>
+            <div class="text-sm text-[var(--text-primary)]">启动应用时自动检查订阅</div>
+            <div class="text-xs text-[var(--text-muted)]">
+              独立于定时间隔，仅检查远程订阅（不请求本地 YAML），在后台异步执行不阻塞主窗口启动
+            </div>
+          </div>
+          <ToggleSwitch
+            :model-value="store.settings.autoUpdateOnStart"
+            :disabled="!store.settings.autoUpdateEnabled"
+            @update:model-value="onToggleAutoUpdateOnStart"
+          />
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 bg-[var(--bg-canvas)]/60 px-5 py-3.5 text-xs sm:grid-cols-2">
+          <div class="flex flex-col gap-0.5">
+            <span class="text-[var(--text-muted)]">上一次自动更新时间（本地时区）</span>
+            <span class="tabular-nums font-medium text-[var(--text-primary)]">
+              {{ formatLocalDateTime(store.autoUpdateStatus.lastAutoUpdateAt, '尚未更新') }}
+            </span>
+          </div>
+          <div class="flex flex-col gap-0.5">
+            <span class="text-[var(--text-muted)]">下一次计划更新时间（本地时区）</span>
+            <span class="tabular-nums font-medium text-[var(--text-primary)]">
+              {{
+                store.settings.autoUpdateEnabled
+                  ? formatLocalDateTime(store.autoUpdateStatus.nextScheduledAt, '计算中…')
+                  : '未计划'
+              }}
+            </span>
+          </div>
         </div>
       </div>
     </section>

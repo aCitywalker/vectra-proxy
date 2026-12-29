@@ -77,6 +77,22 @@ impl ConfigManager {
         &self.paths
     }
 
+    pub fn db(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
+    }
+
+    pub fn get_profile_dto(&self, id: &str) -> AppResult<Option<ProfileDto>> {
+        Ok(profiles_repo::get_profile(&self.db, id)?.map(|r| ProfileDto::from(&r)))
+    }
+
+    pub fn mark_profile_updating(&self, id: &str) -> AppResult<()> {
+        profiles_repo::mark_profile_updating(&self.db, id)
+    }
+
+    pub fn reset_stale_updating_statuses(&self) -> AppResult<usize> {
+        profiles_repo::reset_stale_updating_statuses(&self.db)
+    }
+
     pub fn list_profiles(&self) -> AppResult<Vec<ProfileDto>> {
         let records = profiles_repo::list_profiles(&self.db)?;
         Ok(records.iter().map(ProfileDto::from).collect())
@@ -128,6 +144,7 @@ impl ConfigManager {
             status: "success".to_string(),
             last_error: None,
             updated_at: now,
+            last_attempt_at: Some(now),
             created_at: now,
         };
 
@@ -212,6 +229,7 @@ impl ConfigManager {
             status: "success".to_string(),
             last_error: None,
             updated_at: now,
+            last_attempt_at: Some(now),
             created_at: now,
         };
 
@@ -321,7 +339,13 @@ impl ConfigManager {
 
         match fetch_and_parse {
             Ok((content, parsed)) => {
+                // Re-verify profile still exists before writing to disk (handles profile deletion mid-fetch)
+                if profiles_repo::get_profile(&self.db, id)?.is_none() {
+                    return Err(AppError::new("PROFILE_NOT_FOUND", "订阅已被删除，已放弃写入更新结果"));
+                }
+
                 let yaml_path = self.paths.profile_yaml_path(&existing.file_name);
+                let prev_yaml = fs::read(&yaml_path).ok();
                 write_file_atomically(&yaml_path, content.as_bytes())?;
 
                 let groups_json =
@@ -330,14 +354,22 @@ impl ConfigManager {
                     serde_json::to_string(&parsed.nodes).unwrap_or_else(|_| "[]".into());
                 let now = Utc::now().timestamp_millis();
 
-                profiles_repo::commit_profile_refresh(
+                if let Err(db_err) = profiles_repo::commit_profile_refresh(
                     &self.db,
                     id,
                     parsed.nodes.len() as i64,
                     &groups_json,
                     &nodes_json,
                     now,
-                )?;
+                ) {
+                    // Roll back YAML file on DB commit failure (or remove if profile was deleted)
+                    if db_err.code == "PROFILE_NOT_FOUND" {
+                        let _ = fs::remove_file(&yaml_path);
+                    } else if let Some(old_bytes) = prev_yaml {
+                        let _ = write_file_atomically(&yaml_path, &old_bytes);
+                    }
+                    return Err(db_err);
+                }
 
                 let refreshed = profiles_repo::get_profile(&self.db, id)?
                     .ok_or_else(|| AppError::new("PROFILE_NOT_FOUND", "订阅不存在"))?;
@@ -355,17 +387,20 @@ impl ConfigManager {
                 Ok(ProfileDto::from(&refreshed))
             }
             Err(err) => {
-                // Preserve old YAML file & old node_count intact; only record error message
-                let _ = profiles_repo::mark_profile_error(&self.db, id, &err.message);
-                let _ = logs_repo::append_log(
-                    &self.db,
-                    "error",
-                    "app",
-                    &format!(
-                        "订阅「{}」更新失败（已保留旧配置）：{}",
-                        existing.name, err.message
-                    ),
-                );
+                // Preserve old YAML file & old node_count & last successful updated_at intact;
+                // only record redacted error message and last_attempt_at if profile still exists.
+                if profiles_repo::get_profile(&self.db, id)?.is_some() {
+                    let _ = profiles_repo::mark_profile_error(&self.db, id, &err.message);
+                    let _ = logs_repo::append_log(
+                        &self.db,
+                        "error",
+                        "app",
+                        &format!(
+                            "订阅「{}」更新失败（已保留旧配置）：{}",
+                            existing.name, err.message
+                        ),
+                    );
+                }
                 Err(err)
             }
         }
@@ -727,6 +762,7 @@ impl ConfigManager {
                 status: "success".to_string(),
                 last_error: None,
                 updated_at: entry.updated_at,
+                last_attempt_at: Some(entry.updated_at),
                 created_at: entry.created_at,
             });
             prepared_yamls.push((file_name, entry.yaml_content.clone()));

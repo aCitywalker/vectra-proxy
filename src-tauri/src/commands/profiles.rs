@@ -1,5 +1,6 @@
 use crate::config::manager::{BatchUpdateSummary, ConfigManager};
 use crate::core::proxy_core::ProxyCore;
+use crate::core::sub_updater::SubscriptionUpdateScheduler;
 use crate::database::models::{ProfileDto, ProfileNodesPreview};
 use crate::utils::error::AppResult;
 use std::path::PathBuf;
@@ -51,29 +52,17 @@ pub fn edit_profile(
 
 #[tauri::command]
 pub async fn update_profile(
-    mgr: State<'_, Arc<ConfigManager>>,
-    core: State<'_, Arc<ProxyCore>>,
+    scheduler: State<'_, Arc<SubscriptionUpdateScheduler>>,
     id: String,
 ) -> AppResult<ProfileDto> {
-    let dto = mgr.update_profile(&id).await?;
-    if dto.node_count > 0 {
-        let _ = core.schedule_auto_delay_test(&dto.id);
-    }
-    Ok(dto)
+    scheduler.update_single_profile(&id, "manual").await
 }
 
 #[tauri::command]
 pub async fn update_all_profiles(
-    mgr: State<'_, Arc<ConfigManager>>,
-    core: State<'_, Arc<ProxyCore>>,
+    scheduler: State<'_, Arc<SubscriptionUpdateScheduler>>,
 ) -> AppResult<BatchUpdateSummary> {
-    let summary = mgr.update_all_profiles().await?;
-    for item in &summary.results {
-        if item.success {
-            let _ = core.schedule_auto_delay_test(&item.profile_id);
-        }
-    }
-    Ok(summary)
+    scheduler.update_all_remote_profiles("manual").await
 }
 
 #[tauri::command]

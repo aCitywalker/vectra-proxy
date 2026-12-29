@@ -13,10 +13,30 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import { useVectraStore } from '@/stores/useVectraStore'
-import { formatRelativeTime } from '@/utils/format'
+import { formatLocalDateTime, formatRelativeTime } from '@/utils/format'
 import type { ProfileItem } from '@/types'
 
 const store = useVectraStore()
+
+function normalizedUpdateState(item: ProfileItem): 'idle' | 'updating' | 'success' | 'failed' {
+  if (store.updatingProfileIds[item.id] || item.status === 'updating') return 'updating'
+  if (item.status === 'error' || item.status === 'failed') return 'failed'
+  if (item.status === 'success') return 'success'
+  return 'idle'
+}
+
+function updateStateLabel(state: 'idle' | 'updating' | 'success' | 'failed'): string {
+  switch (state) {
+    case 'updating':
+      return '正在更新'
+    case 'success':
+      return '更新成功'
+    case 'failed':
+      return '更新失败'
+    default:
+      return '空闲'
+  }
+}
 
 // Add / Edit modal state
 const modalOpen = ref(false)
@@ -187,24 +207,65 @@ async function confirmDelete() {
               >
                 当前使用
               </span>
+              <span
+                v-if="item.sourceType === 'remote'"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+                :class="
+                  normalizedUpdateState(item) === 'updating'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : normalizedUpdateState(item) === 'success'
+                      ? 'bg-[var(--status-connected-bg)] text-[var(--status-connected)]'
+                      : normalizedUpdateState(item) === 'failed'
+                        ? 'bg-[var(--status-error-bg)] text-[var(--status-error)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                "
+              >
+                <Loader2
+                  v-if="normalizedUpdateState(item) === 'updating'"
+                  class="h-2.5 w-2.5 animate-spin"
+                />
+                {{ updateStateLabel(normalizedUpdateState(item)) }}
+              </span>
             </div>
 
             <div class="mt-1 truncate font-mono text-[11.5px] text-[var(--text-muted)]">
               {{ item.urlMasked ?? item.fileName }}
             </div>
 
-            <div class="mt-1.5 flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--text-muted)]">
+            <div class="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
               <span class="tabular-nums">已解析节点：{{ item.nodeCount }} 个</span>
-              <span>更新于 {{ formatRelativeTime(item.updatedAt) }}</span>
+              <span class="tabular-nums" :title="formatRelativeTime(item.updatedAt)">
+                上次成功更新：{{ formatLocalDateTime(item.updatedAt, '尚未更新') }}
+              </span>
               <span
-                v-if="store.updatingProfileIds[item.id]"
+                v-if="normalizedUpdateState(item) === 'updating'"
                 class="text-[var(--accent-text)]"
               >
-                正在下载并校验…
+                正在下载并校验新配置…
               </span>
-              <span v-else-if="item.status === 'error'" class="text-[var(--status-error)]">
-                上次更新失败（已保留旧配置）：{{ item.lastError ?? '未知错误' }}
+              <span v-else-if="normalizedUpdateState(item) === 'failed'" class="text-[var(--status-error)]">
+                最近更新失败（已保留旧配置）：{{ item.lastError ?? '网络异常或配置格式无效' }}
               </span>
+            </div>
+
+            <!-- Distinction between persisted updated YAML and active running Mihomo config -->
+            <div
+              v-if="
+                store.pendingReloadProfileIds[item.id] &&
+                store.status === 'Connected' &&
+                store.runningProfileId === item.id
+              "
+              class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 px-3 py-1.5 text-[11.5px] text-[var(--accent-text)]"
+              @click.stop
+            >
+              <span>新订阅内容已安全保存，当前代理连接未中断；重启内核后将应用最新配置。</span>
+              <button
+                type="button"
+                class="cursor-pointer rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                @click="store.restartCore"
+              >
+                应用新配置
+              </button>
             </div>
 
             <!-- Real-time per-profile auto/manual delay test progress -->
@@ -288,19 +349,20 @@ async function confirmDelete() {
         </div>
 
         <!-- Row Actions -->
-        <div class="flex shrink-0 items-center gap-1 self-end sm:self-center">
+        <div class="flex shrink-0 items-center gap-1.5 self-end sm:self-center">
           <button
             v-if="item.sourceType === 'remote'"
             type="button"
-            :disabled="Boolean(store.updatingProfileIds[item.id])"
-            class="cursor-pointer rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:cursor-wait disabled:opacity-60"
-            title="更新此订阅"
+            :disabled="normalizedUpdateState(item) === 'updating'"
+            class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-wait disabled:opacity-60"
+            title="立即更新此订阅"
             @click="store.updateProfile(item.id)"
           >
             <RefreshCw
-              class="h-3.5 w-3.5"
-              :class="{ 'animate-spin': Boolean(store.updatingProfileIds[item.id]) }"
+              class="h-3 w-3"
+              :class="{ 'animate-spin': normalizedUpdateState(item) === 'updating' }"
             />
+            <span>{{ normalizedUpdateState(item) === 'updating' ? '更新中' : '立即更新' }}</span>
           </button>
 
           <button

@@ -34,4 +34,13 @@ describe('useVectraStore (Phase 4 Windows system integration)', () => {
     ).toBe('开启 TUN 虚拟网卡模式需要 Windows 管理员权限')
     expect(extractErrorMessage(null, '默认错误')).toBe('默认错误')
   })
+
+  it('initializes Phase 6 subscription auto-update defaults accurately', () => {
+    const store = useVectraStore()
+    expect(store.settings.autoUpdateEnabled).toBe(true)
+    expect(store.settings.autoUpdateIntervalHours).toBe(6)
+    expect(store.settings.autoUpdateOnStart).toBe(true)
+    expect(store.autoUpdateStatus.lastAutoUpdateAt).toBeNull()
+    expect(store.pendingReloadProfileIds).toEqual({})
+  })
 })

@@ -19,13 +19,14 @@ fn map_profile_row(row: &Row<'_>) -> rusqlite::Result<ProfileRecord> {
         status: row.get(11)?,
         last_error: row.get(12)?,
         updated_at: row.get(13)?,
-        created_at: row.get(14)?,
+        last_attempt_at: row.get(14)?,
+        created_at: row.get(15)?,
     })
 }
 
 const SELECT_COLUMNS: &str = "id, name, source_type, url_encrypted, url_hash, url_masked,
     file_name, node_count, proxy_groups_json, nodes_json,
-    is_active, status, last_error, updated_at, created_at";
+    is_active, status, last_error, updated_at, last_attempt_at, created_at";
 
 pub fn list_profiles(db: &Database) -> AppResult<Vec<ProfileRecord>> {
     let conn = db.lock()?;
@@ -91,8 +92,8 @@ pub fn insert_profile(db: &Database, record: &ProfileRecord) -> AppResult<()> {
         "INSERT INTO profiles (
             id, name, source_type, url_encrypted, url_hash, url_masked,
             file_name, node_count, proxy_groups_json, nodes_json,
-            is_active, status, last_error, updated_at, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            is_active, status, last_error, updated_at, last_attempt_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             record.id,
             record.name,
@@ -108,6 +109,7 @@ pub fn insert_profile(db: &Database, record: &ProfileRecord) -> AppResult<()> {
             record.status,
             record.last_error,
             record.updated_at,
+            record.last_attempt_at,
             record.created_at,
         ],
     )
@@ -174,7 +176,7 @@ pub fn commit_profile_refresh(
         .execute(
             "UPDATE profiles
              SET node_count = ?1, proxy_groups_json = ?2, nodes_json = ?3,
-                 status = 'success', last_error = NULL, updated_at = ?4
+                 status = 'success', last_error = NULL, updated_at = ?4, last_attempt_at = ?4
              WHERE id = ?5",
             params![node_count, proxy_groups_json, nodes_json, updated_at, id],
         )
@@ -189,12 +191,40 @@ pub fn commit_profile_refresh(
     Ok(())
 }
 
-/// Records an update failure WITHOUT touching existing node_count, parsed groups, or YAML file.
-pub fn mark_profile_error(db: &Database, id: &str, error_msg: &str) -> AppResult<()> {
+/// Marks a profile as currently updating without modifying its last successful `updated_at`
+/// or existing valid config metadata.
+pub fn mark_profile_updating(db: &Database, id: &str) -> AppResult<()> {
     let conn = db.lock()?;
     conn.execute(
-        "UPDATE profiles SET status = 'error', last_error = ?1 WHERE id = ?2",
-        params![error_msg, id],
+        "UPDATE profiles SET status = 'updating' WHERE id = ?1",
+        params![id],
+    )
+    .map_err(|e| AppError::with_detail("DB_UPDATE_FAILED", "标记订阅更新中状态失败", e.to_string()))?;
+    Ok(())
+}
+
+/// Resets any stale `updating` profile statuses left behind by an unexpected app crash or exit.
+pub fn reset_stale_updating_statuses(db: &Database) -> AppResult<usize> {
+    let conn = db.lock()?;
+    let affected = conn
+        .execute(
+            "UPDATE profiles
+             SET status = CASE WHEN last_error IS NOT NULL THEN 'error' ELSE 'idle' END
+             WHERE status = 'updating'",
+            [],
+        )
+        .map_err(|e| AppError::with_detail("DB_UPDATE_FAILED", "清理遗留更新状态失败", e.to_string()))?;
+    Ok(affected)
+}
+
+/// Records an update failure WITHOUT touching existing node_count, parsed groups,
+/// last successful `updated_at`, or YAML file. Only updates `status`, `last_error`, and `last_attempt_at`.
+pub fn mark_profile_error(db: &Database, id: &str, error_msg: &str) -> AppResult<()> {
+    let conn = db.lock()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE profiles SET status = 'error', last_error = ?1, last_attempt_at = ?2 WHERE id = ?3",
+        params![error_msg, now, id],
     )
     .map_err(|e| AppError::with_detail("DB_UPDATE_FAILED", "记录订阅错误状态失败", e.to_string()))?;
     Ok(())
@@ -301,8 +331,8 @@ pub fn replace_all_from_backup(
             "INSERT INTO profiles (
                 id, name, source_type, url_encrypted, url_hash, url_masked,
                 file_name, node_count, proxy_groups_json, nodes_json,
-                is_active, status, last_error, updated_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                is_active, status, last_error, updated_at, last_attempt_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 record.id,
                 record.name,
@@ -318,6 +348,7 @@ pub fn replace_all_from_backup(
                 record.status,
                 record.last_error,
                 record.updated_at,
+                record.last_attempt_at,
                 record.created_at,
             ],
         )

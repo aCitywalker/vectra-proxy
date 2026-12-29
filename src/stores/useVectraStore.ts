@@ -4,6 +4,7 @@ import type {
   ActiveConnection,
   AppMeta,
   AppSettings,
+  AutoUpdateStatusSnapshot,
   ConnectionStateSnapshot,
   ConnectionStatus,
   CoreInstallInfo,
@@ -13,6 +14,7 @@ import type {
   ProfileDelayTaskSnapshot,
   ProfileItem,
   ProfileSelectionSnapshot,
+  ProfileUpdateEvent,
   ProxyGroup,
   ProxyMode,
   RuleEntry,
@@ -38,6 +40,7 @@ import {
   apiExportFullBackupFile,
   apiExportSettingsFile,
   apiGetAutostartEnabled,
+  apiGetAutoUpdateStatus,
   apiGetConnectionState,
   apiGetCoreInstallInfo,
   apiGetCoreLogs,
@@ -86,6 +89,8 @@ import {
   isTauriRuntime,
   onCoreLog,
   onDelayUpdate,
+  onProfileUpdate,
+  onAutoUpdateStatus,
   onSelectionChanged,
   onStateChanged,
   onTrafficTick,
@@ -117,6 +122,9 @@ const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   socksPort: 7899,
   proxyMode: 'rule',
   logLevel: 'info',
+  autoUpdateEnabled: true,
+  autoUpdateIntervalHours: 6,
+  autoUpdateOnStart: true,
 }
 
 function toPersistedSettings(s: AppSettings): PersistedSettings {
@@ -134,6 +142,9 @@ function toPersistedSettings(s: AppSettings): PersistedSettings {
     socksPort: s.socksPort,
     proxyMode: s.proxyMode,
     logLevel: s.logLevel,
+    autoUpdateEnabled: s.autoUpdateEnabled,
+    autoUpdateIntervalHours: s.autoUpdateIntervalHours,
+    autoUpdateOnStart: s.autoUpdateOnStart,
   }
 }
 
@@ -172,6 +183,18 @@ export const useVectraStore = defineStore('vectra', () => {
   const submittingProfile = ref(false)
   const updatingAllProfiles = ref(false)
   const updatingProfileIds = ref<Record<string, boolean>>({})
+  const pendingReloadProfileIds = ref<Record<string, boolean>>({})
+  const autoUpdateStatus = ref<AutoUpdateStatusSnapshot>({
+    enabled: true,
+    intervalHours: 6,
+    onStart: true,
+    isRunning: false,
+    updatingProfileIds: [],
+    lastAutoUpdateAt: null,
+    nextScheduledAt: null,
+    lastSucceeded: 0,
+    lastFailed: 0,
+  })
   const savingSettings = ref(false)
   const settingsBusy = ref(false)
 
@@ -469,6 +492,53 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
+  function applyAutoUpdateStatus(snap: AutoUpdateStatusSnapshot) {
+    autoUpdateStatus.value = snap
+    const nextMap: Record<string, boolean> = {}
+    for (const id of snap.updatingProfileIds) {
+      nextMap[id] = true
+    }
+    updatingProfileIds.value = nextMap
+  }
+
+  function applyProfileUpdateEvent(ev: ProfileUpdateEvent) {
+    const idx = profiles.value.findIndex((p) => p.id === ev.profileId)
+    if (idx !== -1) {
+      const current = profiles.value[idx]
+      const updated: ProfileItem = {
+        ...current,
+        status: ev.status,
+        lastError: ev.status === 'failed' ? ev.error : ev.status === 'success' ? null : current.lastError,
+        updatedAt: ev.updatedAt ?? current.updatedAt,
+        lastAttemptAt: ev.lastAttemptAt ?? current.lastAttemptAt,
+        nodeCount: ev.nodeCount ?? current.nodeCount,
+      }
+      profiles.value = [
+        ...profiles.value.slice(0, idx),
+        updated,
+        ...profiles.value.slice(idx + 1),
+      ]
+    }
+
+    if (ev.status === 'success' && ev.runningConfigPendingReload) {
+      pendingReloadProfileIds.value = {
+        ...pendingReloadProfileIds.value,
+        [ev.profileId]: true,
+      }
+    }
+
+    if (ev.status === 'success' || ev.status === 'failed') {
+      void apiListProfiles()
+        .then((list) => {
+          profiles.value = list
+          if (status.value !== 'Connected') {
+            void loadOfflineProfileNodes()
+          }
+        })
+        .catch(() => {})
+    }
+  }
+
   function applyDelaySnapshot(snap: ProfileDelayTaskSnapshot) {
     delayTasksByProfile.value = {
       ...delayTasksByProfile.value,
@@ -610,6 +680,8 @@ export const useVectraStore = defineStore('vectra', () => {
             onTrafficTick((tick) => applyTrafficPayload(tick)),
             onDelayUpdate((snap) => applyDelaySnapshot(snap)),
             onSelectionChanged((snap) => applySelectionSnapshot(snap)),
+            onProfileUpdate((ev) => applyProfileUpdateEvent(ev)),
+            onAutoUpdateStatus((st) => applyAutoUpdateStatus(st)),
             onCoreLog((entry) => {
               logs.value.push(entry)
               if (logs.value.length > 1000) {
@@ -627,6 +699,7 @@ export const useVectraStore = defineStore('vectra', () => {
           trafficSnap,
           delaySnaps,
           selSnaps,
+          autoUpdStatus,
         ] = await Promise.all([
           apiGetSettings(),
           apiListProfiles(),
@@ -635,7 +708,12 @@ export const useVectraStore = defineStore('vectra', () => {
           apiGetTrafficSnapshot(),
           apiGetDelayTestSnapshots().catch(() => [] as ProfileDelayTaskSnapshot[]),
           apiGetSelectionStates().catch(() => [] as ProfileSelectionSnapshot[]),
+          apiGetAutoUpdateStatus().catch(() => null),
         ])
+
+        if (autoUpdStatus) {
+          applyAutoUpdateStatus(autoUpdStatus)
+        }
 
         const delayMap: Record<string, ProfileDelayTaskSnapshot> = {}
         delaySnaps.forEach((s) => {
@@ -753,6 +831,7 @@ export const useVectraStore = defineStore('vectra', () => {
 
     try {
       const snap = await apiConnectProxy()
+      pendingReloadProfileIds.value = {}
       applyStateSnapshot(snap)
       await Promise.all([
         refreshLiveProxiesAndRules(),
@@ -775,6 +854,7 @@ export const useVectraStore = defineStore('vectra', () => {
     if (!isTauriRuntime()) return
     try {
       const snap = await apiRestartProxy()
+      pendingReloadProfileIds.value = {}
       applyStateSnapshot(snap)
       await Promise.all([
         refreshLiveProxiesAndRules(),
@@ -1228,13 +1308,22 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const refreshed = await apiUpdateProfile(id)
       profiles.value = await apiListProfiles()
-      if (refreshed.isActive && status.value === 'Connected') {
-        await restartCore()
+      const isRunningActive = status.value === 'Connected' && runningProfileId.value === refreshed.id
+      if (isRunningActive) {
+        pendingReloadProfileIds.value = {
+          ...pendingReloadProfileIds.value,
+          [refreshed.id]: true,
+        }
       } else if (refreshed.isActive) {
         await loadOfflineProfileNodes()
       }
       await refreshLogsFromBackend()
-      pushToast(`订阅「${refreshed.name}」更新成功（共 ${refreshed.nodeCount} 个节点）`, 'success')
+      pushToast(
+        isRunningActive
+          ? `订阅「${refreshed.name}」已保存（共 ${refreshed.nodeCount} 个节点），当前连接未中断，重启内核后生效`
+          : `订阅「${refreshed.name}」更新成功（共 ${refreshed.nodeCount} 个节点），已触发节点测速`,
+        'success',
+      )
     } catch (err) {
       try {
         profiles.value = await apiListProfiles()
@@ -1261,14 +1350,26 @@ export const useVectraStore = defineStore('vectra', () => {
     try {
       const summary = await apiUpdateAllProfiles()
       profiles.value = summary.profiles
-      if (status.value === 'Connected' && summary.succeeded > 0) {
-        await restartCore()
-      } else {
+      const activeUpdatedWhileConnected =
+        status.value === 'Connected' &&
+        runningProfileId.value != null &&
+        summary.results.some((r) => r.success && r.profileId === runningProfileId.value)
+      if (activeUpdatedWhileConnected && runningProfileId.value) {
+        pendingReloadProfileIds.value = {
+          ...pendingReloadProfileIds.value,
+          [runningProfileId.value]: true,
+        }
+      } else if (status.value !== 'Connected') {
         await loadOfflineProfileNodes()
       }
       await refreshLogsFromBackend()
       if (summary.failed === 0) {
-        pushToast(`全部 ${summary.succeeded} 个远程订阅更新成功`, 'success')
+        pushToast(
+          activeUpdatedWhileConnected
+            ? `全部 ${summary.succeeded} 个远程订阅已更新并保存（当前连接未中断）`
+            : `全部 ${summary.succeeded} 个远程订阅更新成功，已触发节点测速`,
+          'success',
+        )
       } else {
         pushToast(
           `更新完成：成功 ${summary.succeeded} 个，失败 ${summary.failed} 个（失败项已保留旧配置）`,
@@ -1316,6 +1417,9 @@ export const useVectraStore = defineStore('vectra', () => {
       const nextSel = { ...selectionStatesByProfile.value }
       delete nextSel[id]
       selectionStatesByProfile.value = nextSel
+      const nextReload = { ...pendingReloadProfileIds.value }
+      delete nextReload[id]
+      pendingReloadProfileIds.value = nextReload
       await Promise.all([loadOfflineProfileNodes(), refreshLogsFromBackend()])
       pushToast('已删除配置及对应本地文件', 'info')
     } catch (err) {
@@ -1467,6 +1571,8 @@ export const useVectraStore = defineStore('vectra', () => {
     submittingProfile,
     updatingAllProfiles,
     updatingProfileIds,
+    pendingReloadProfileIds,
+    autoUpdateStatus,
     savingSettings,
     settingsBusy,
     status,

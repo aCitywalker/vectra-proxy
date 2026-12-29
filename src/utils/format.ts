@@ -32,6 +32,21 @@ export function formatRelativeTime(timestampMs: number): string {
 }
 
 /**
+ * Formats a Unix millisecond timestamp using the user's local timezone (YYYY-MM-DD HH:mm:ss).
+ */
+export function formatLocalDateTime(
+  timestampMs: number | null | undefined,
+  emptyLabel = '尚未更新',
+): string {
+  if (timestampMs == null || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return emptyLabel
+  }
+  const d = new Date(timestampMs)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/**
  * Masks query tokens and credentials in subscription URLs for safe UI display.
  */
 export function maskSubscriptionUrl(rawUrl: string): string {

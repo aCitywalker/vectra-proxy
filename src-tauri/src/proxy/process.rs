@@ -21,7 +21,8 @@ use crate::platform::windows::process_guard::{terminate_if_exact_exe, ProcessJob
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const MAX_LOG_LINES: usize = 500;
+const MAX_LOG_LINES: usize = 800;
+const MAX_STDERR_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotation cap
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +54,7 @@ pub struct MihomoProcessManager {
     paths: DataPaths,
     running: AsyncMutex<Option<RunningChild>>,
     logs: Arc<Mutex<VecDeque<CoreLogLine>>>,
+    last_fatal_line: Arc<Mutex<Option<String>>>,
     log_seq: Arc<std::sync::atomic::AtomicU64>,
     on_log: Mutex<Option<LogCallback>>,
 }
@@ -64,6 +66,7 @@ impl MihomoProcessManager {
             paths,
             running: AsyncMutex::new(None),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+            last_fatal_line: Arc::new(Mutex::new(None)),
             log_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_log: Mutex::new(None),
         }
@@ -167,12 +170,17 @@ impl MihomoProcessManager {
             },
         );
 
+        // Clear previous fatal header before launching a fresh core process
+        if let Ok(mut f) = self.last_fatal_line.lock() {
+            *f = None;
+        }
+
         // Spawn stdout & stderr capture tasks (redacted!)
         if let Some(stdout) = child.stdout.take() {
-            self.spawn_stream_reader(stdout, "info");
+            self.spawn_stream_reader(stdout, "info", false);
         }
         if let Some(stderr) = child.stderr.take() {
-            self.spawn_stream_reader(stderr, "error");
+            self.spawn_stream_reader(stderr, "error", true);
         }
 
         // Wait briefly to catch immediate launch crashes (e.g., bad config / bind error)
@@ -314,6 +322,10 @@ impl MihomoProcessManager {
         }
     }
 
+    pub fn last_fatal_summary(&self) -> Option<String> {
+        self.last_fatal_line.lock().ok().and_then(|g| g.clone())
+    }
+
     fn recent_error_summary(&self) -> String {
         self.logs
             .lock()
@@ -356,13 +368,15 @@ impl MihomoProcessManager {
         }
     }
 
-    fn spawn_stream_reader<R>(&self, reader: R, default_level: &'static str)
+    fn spawn_stream_reader<R>(&self, reader: R, default_level: &'static str, is_stderr: bool)
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
         let logs = Arc::clone(&self.logs);
+        let last_fatal = Arc::clone(&self.last_fatal_line);
         let log_seq = Arc::clone(&self.log_seq);
         let on_log = self.on_log.lock().ok().and_then(|g| g.clone());
+        let stderr_log_path = self.paths.logs_dir.join("core-stderr.log");
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
@@ -373,6 +387,19 @@ impl MihomoProcessManager {
                 }
                 let level = detect_mihomo_log_level(trimmed, default_level);
                 let clean = redact_sensitive_text(trimmed);
+
+                if is_stderr {
+                    // Preserve the very first Go panic / fatal error header before stack traces scroll it away
+                    if is_fatal_header_line(&clean) {
+                        if let Ok(mut f) = last_fatal.lock() {
+                            if f.is_none() {
+                                *f = Some(clean.clone());
+                            }
+                        }
+                    }
+                    append_rotated_stderr_line(&stderr_log_path, &clean);
+                }
+
                 let seq = log_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let entry = CoreLogLine {
                     id: format!("core-{seq}"),
@@ -392,6 +419,31 @@ impl MihomoProcessManager {
                 }
             }
         });
+    }
+}
+
+fn is_fatal_header_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("panic:")
+        || lower.starts_with("fatal error:")
+        || lower.starts_with("runtime:")
+        || lower.starts_with("exception ")
+        || lower.contains("unexpected fault address")
+}
+
+fn append_rotated_stderr_line(path: &Path, clean_line: &str) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= MAX_STDERR_FILE_BYTES {
+            let backup = path.with_extension("log.1");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(path, &backup);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "[{ts}] {clean_line}");
     }
 }
 

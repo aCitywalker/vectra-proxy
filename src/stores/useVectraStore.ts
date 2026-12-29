@@ -541,8 +541,8 @@ export const useVectraStore = defineStore('vectra', () => {
             onDelayUpdate((snap) => applyDelaySnapshot(snap)),
             onCoreLog((entry) => {
               logs.value.push(entry)
-              if (logs.value.length > 350) {
-                logs.value.splice(0, logs.value.length - 350)
+              if (logs.value.length > 1000) {
+                logs.value.splice(0, logs.value.length - 1000)
               }
             }),
           ])

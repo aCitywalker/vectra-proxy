@@ -112,19 +112,19 @@ struct ActiveProbeHandle {
     child: Child,
     #[cfg(target_os = "windows")]
     _job_guard: Option<ProcessJobGuard>,
-    probe_yaml_path: PathBuf,
+    probe_dir: PathBuf,
 }
 
 impl ActiveProbeHandle {
     async fn stop_and_cleanup(mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
-        let _ = fs::remove_file(&self.probe_yaml_path);
+        let _ = fs::remove_dir_all(&self.probe_dir);
     }
 
     fn stop_blocking(mut self) {
         let _ = self.child.start_kill();
-        let _ = fs::remove_file(&self.probe_yaml_path);
+        let _ = fs::remove_dir_all(&self.probe_dir);
     }
 }
 
@@ -797,33 +797,42 @@ impl DelayTestManager {
         let probe_ctrl_port = pick_free_loopback_port()?;
         let probe_secret = format!("vprobe-{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let short_id = Uuid::new_v4().simple().to_string();
-        let probe_yaml_path = self
+        // Give each ephemeral probe core its OWN isolated `-d` directory so it NEVER contends
+        // with the formal Mihomo process's `runtime/cache.db` (bbolt) file lock.
+        let probe_dir = self
             .paths
             .runtime_dir
-            .join(format!("probe-{}-{}.yaml", sanitize_id(profile_id), &short_id[..8]));
+            .join(format!("probe-{}-{}", sanitize_id(profile_id), &short_id[..8]));
+        fs::create_dir_all(&probe_dir).map_err(|e| {
+            AppError::with_detail("PROBE_DIR_CREATE_FAILED", "创建独立测速目录失败", e.to_string())
+        })?;
+        let probe_yaml_path = probe_dir.join("probe.yaml");
 
-        RuntimeConfigBuilder::build_probe(
+        if let Err(e) = RuntimeConfigBuilder::build_probe(
             raw_yaml_path,
             &probe_yaml_path,
             probe_mixed_port,
             probe_ctrl_port,
             &probe_secret,
-        )?;
+        ) {
+            let _ = fs::remove_dir_all(&probe_dir);
+            return Err(e);
+        }
 
         let core_exe = self.paths.core_exe_path();
         if let Err(e) = RuntimeConfigBuilder::validate_with_mihomo(
             &core_exe,
-            &self.paths.runtime_dir,
+            &probe_dir,
             &probe_yaml_path,
         ) {
-            let _ = fs::remove_file(&probe_yaml_path);
+            let _ = fs::remove_dir_all(&probe_dir);
             return Err(e);
         }
 
         let mut cmd = Command::new(&core_exe);
-        cmd.current_dir(&self.paths.runtime_dir)
+        cmd.current_dir(&probe_dir)
             .arg("-d")
-            .arg(&self.paths.runtime_dir)
+            .arg(&probe_dir)
             .arg("-f")
             .arg(&probe_yaml_path)
             .stdout(Stdio::null())
@@ -834,13 +843,13 @@ impl DelayTestManager {
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         let mut child = cmd.spawn().map_err(|e| {
-            let _ = fs::remove_file(&probe_yaml_path);
+            let _ = fs::remove_dir_all(&probe_dir);
             AppError::with_detail("PROBE_CORE_SPAWN_FAILED", "启动测速内核实例失败", e.to_string())
         })?;
 
         let pid = child.id().ok_or_else(|| {
             let _ = child.start_kill();
-            let _ = fs::remove_file(&probe_yaml_path);
+            let _ = fs::remove_dir_all(&probe_dir);
             AppError::new("PROBE_CORE_NO_PID", "测速内核启动后未获取到 PID")
         })?;
 
@@ -865,7 +874,7 @@ impl DelayTestManager {
         if !ready {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            let _ = fs::remove_file(&probe_yaml_path);
+            let _ = fs::remove_dir_all(&probe_dir);
             return Err(AppError::new(
                 "PROBE_CORE_TIMEOUT",
                 "测速内核控制接口启动超时，已自动清理",
@@ -878,7 +887,7 @@ impl DelayTestManager {
                 child,
                 #[cfg(target_os = "windows")]
                 _job_guard: job_guard,
-                probe_yaml_path,
+                probe_dir,
             },
         ))
     }

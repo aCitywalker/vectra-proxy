@@ -1279,9 +1279,15 @@ impl ProxyCore {
                 if let Some(exit_code) = process_mgr.poll_exit().await {
                     // Safely restore Windows system proxy on unexpected Mihomo crash so user doesn't lose internet!
                     let _ = sysproxy_mgr.disable_if_owned();
-                    let msg = format!(
-                        "代理内核意外退出（退出码 {exit_code:?}），已自动恢复修改前的系统代理设置"
-                    );
+                    let fatal_hint = process_mgr.last_fatal_summary();
+                    let msg = match fatal_hint {
+                        Some(hint) => format!(
+                            "代理内核意外退出（退出码 {exit_code:?}：{hint}），已自动恢复修改前的系统代理设置"
+                        ),
+                        None => format!(
+                            "代理内核意外退出（退出码 {exit_code:?}），已自动恢复修改前的系统代理设置"
+                        ),
+                    };
                     let snapshot = {
                         let mut st = state.lock().unwrap();
                         st.status = ConnectionStatus::Error;

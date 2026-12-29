@@ -27,7 +27,7 @@ Vectra 采用模块化轻量设计，清晰区分以下四个独立部分：
 Get-FileHash .\Vectra-0.1.0-x64-setup.exe -Algorithm SHA256
 ```
 
-- **v0.1.0 官方校验值**：`8d5561e17e7af17ee97084cb6bb55a378a04406eb078d2367d071a08226035b9`
+- **v0.1.0 官方校验值**：`5f78d1306dfd2d815489c635e9e17bbe9045092c3f5e5f5c3642a7c8ad0d564a`
 
 ---
 

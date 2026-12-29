@@ -144,7 +144,9 @@ impl RuntimeConfigBuilder {
             let mut tun_map = Mapping::new();
             set_key(&mut tun_map, "enable", Value::Bool(true));
             set_key(&mut tun_map, "device", Value::String("Vectra".into()));
-            set_key(&mut tun_map, "stack", Value::String("mixed".into()));
+            // Use Windows native `system` stack instead of `mixed`/`gvisor` to avoid Go 1.26
+            // gVisor `runtime_unsafe` / `sleep_unsafe` panics (exit code 2) under Windows TUN load.
+            set_key(&mut tun_map, "stack", Value::String("system".into()));
             set_key(&mut tun_map, "auto-route", Value::Bool(true));
             set_key(&mut tun_map, "auto-detect-interface", Value::Bool(true));
             set_key(

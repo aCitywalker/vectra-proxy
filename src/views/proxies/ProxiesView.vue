@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Check, Loader2, Search, Zap } from 'lucide-vue-next'
+import { Check, Loader2, Search, Sparkles, Hand, Zap, RefreshCw } from 'lucide-vue-next'
 import { useVectraStore } from '@/stores/useVectraStore'
 import type { ProxyNode } from '@/types'
 
@@ -69,18 +69,134 @@ function delayDisplay(node: ProxyNode): { text: string; colorClass: string } {
         </p>
       </div>
 
-      <button
-        v-if="currentGroup"
-        type="button"
-        :disabled="store.testingGroup || store.isTestingActiveProfile"
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-        @click="store.testGroupDelays(currentGroup.name)"
-      >
-        <Loader2 v-if="store.testingGroup || store.isTestingActiveProfile" class="h-3.5 w-3.5 animate-spin" />
-        <Zap v-else class="h-3.5 w-3.5" />
-        {{ store.isTestingActiveProfile ? '测速进行中…' : '测试当前组延迟' }}
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- Clear mutually exclusive Auto vs Manual mode switch -->
+        <div
+          v-if="store.activeProfile"
+          class="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5"
+        >
+          <button
+            type="button"
+            :disabled="store.switchingSelectionMode"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="
+              store.currentSelectionMode === 'auto'
+                ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-2xs'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            "
+            @click="store.setSelectionMode('auto')"
+          >
+            <Sparkles class="h-3.5 w-3.5" />
+            自动选择
+          </button>
+          <button
+            type="button"
+            :disabled="store.switchingSelectionMode"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors"
+            :class="
+              store.currentSelectionMode === 'manual'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            "
+            @click="store.setSelectionMode('manual')"
+          >
+            <Hand class="h-3.5 w-3.5" />
+            手动选择
+          </button>
+        </div>
+
+        <button
+          v-if="currentGroup"
+          type="button"
+          :disabled="store.testingGroup || store.isTestingActiveProfile"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          @click="store.testGroupDelays(currentGroup.name)"
+        >
+          <Loader2 v-if="store.testingGroup || store.isTestingActiveProfile" class="h-3.5 w-3.5 animate-spin" />
+          <Zap v-else class="h-3.5 w-3.5" />
+          {{ store.isTestingActiveProfile ? '测速进行中…' : '测试当前组延迟' }}
+        </button>
+      </div>
     </div>
+
+    <!-- Auto / Manual Selection Status Banner (inline, non-intrusive) -->
+    <section
+      v-if="store.activeProfile"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
+      :class="
+        store.activeProfileSelection?.autoStatus === 'no_available' ||
+        store.activeProfileSelection?.autoStatus === 'switch_failed'
+          ? 'border-[var(--status-error)]/40 bg-[var(--status-error-bg)]'
+          : store.currentSelectionMode === 'auto'
+            ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]/50'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+      "
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <span
+          class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
+          :class="
+            store.currentSelectionMode === 'auto'
+              ? 'bg-[var(--accent)] text-white'
+              : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+          "
+        >
+          <Sparkles v-if="store.currentSelectionMode === 'auto'" class="h-3 w-3" />
+          <Hand v-else class="h-3 w-3" />
+          {{ store.currentSelectionMode === 'auto' ? '自动选择' : '手动选择' }}
+        </span>
+
+        <span class="text-[var(--text-secondary)]">
+          当前节点：
+          <strong class="font-medium text-[var(--text-primary)]">
+            {{ store.activeNodeName }}
+          </strong>
+        </span>
+
+        <span
+          v-if="store.activeNodeDelayMs != null"
+          class="tabular-nums rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium"
+          :class="
+            store.activeNodeDelayMs <= 100
+              ? 'text-[var(--status-connected)]'
+              : store.activeNodeDelayMs <= 200
+                ? 'text-[var(--status-connecting)]'
+                : 'text-[var(--status-error)]'
+          "
+        >
+          {{ store.activeNodeDelayMs }} ms
+        </span>
+
+        <span
+          v-if="store.activeProfileSelection?.message"
+          class="text-[11.5px]"
+          :class="
+            store.activeProfileSelection.autoStatus === 'no_available' ||
+            store.activeProfileSelection.autoStatus === 'switch_failed'
+              ? 'text-[var(--status-error)]'
+              : 'text-[var(--text-muted)]'
+          "
+        >
+          · {{ store.activeProfileSelection.message }}
+        </span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          v-if="store.currentSelectionMode === 'auto'"
+          type="button"
+          :disabled="store.switchingSelectionMode"
+          class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          @click="store.triggerAutoSelectNow"
+        >
+          <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': store.switchingSelectionMode }" />
+          重新评估
+        </button>
+        <span v-else class="text-[11px] text-[var(--text-muted)]">
+          点击任意节点立即切换（自动测速不会覆盖手动选择）
+        </span>
+      </div>
+    </section>
 
     <!-- Real-time Delay Test Progress Summary Bar -->
     <section

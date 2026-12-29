@@ -206,11 +206,32 @@ async function handleQuickUpdateSub() {
             </span>
           </div>
 
-          <div class="grid grid-cols-1 gap-x-8 gap-y-2 pt-1 sm:grid-cols-3">
+          <div class="grid grid-cols-2 gap-x-6 gap-y-2 pt-1 sm:grid-cols-4">
+            <div>
+              <div class="text-[11px] text-[var(--text-muted)]">选择模式</div>
+              <div class="mt-0.5 flex items-center gap-1.5 text-sm font-medium text-[var(--text-primary)]">
+                <span>{{ store.currentSelectionMode === 'auto' ? '自动选择' : '手动选择' }}</span>
+              </div>
+            </div>
             <div>
               <div class="text-[11px] text-[var(--text-muted)]">当前节点</div>
-              <div class="mt-0.5 truncate text-sm font-medium text-[var(--text-primary)]">
-                {{ store.activeNodeName }}
+              <div class="mt-0.5 flex items-center gap-1.5">
+                <span class="truncate text-sm font-medium text-[var(--text-primary)]">
+                  {{ store.activeNodeName }}
+                </span>
+                <span
+                  v-if="store.activeNodeDelayMs != null"
+                  class="tabular-nums shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium"
+                  :class="
+                    store.activeNodeDelayMs <= 100
+                      ? 'text-[var(--status-connected)]'
+                      : store.activeNodeDelayMs <= 200
+                        ? 'text-[var(--status-connecting)]'
+                        : 'text-[var(--status-error)]'
+                  "
+                >
+                  {{ store.activeNodeDelayMs }} ms
+                </span>
               </div>
             </div>
             <div>

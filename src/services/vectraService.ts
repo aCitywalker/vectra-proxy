@@ -17,8 +17,10 @@ import type {
   ProfileDelayTaskSnapshot,
   ProfileItem,
   ProfileNodesPreview,
+  ProfileSelectionSnapshot,
   RestoreProxyResponse,
   RuleEntry,
+  SelectionMode,
   SystemProxyStatus,
   TrafficEventPayload,
   TunEnvironmentInfo,
@@ -301,6 +303,21 @@ export async function apiCancelProfileDelayTest(profileId: string): Promise<void
   return invoke<void>('cancel_profile_delay_test', { profileId })
 }
 
+export async function apiGetSelectionStates(): Promise<ProfileSelectionSnapshot[]> {
+  return invoke<ProfileSelectionSnapshot[]>('get_selection_states')
+}
+
+export async function apiSetSelectionMode(
+  profileId: string,
+  mode: SelectionMode,
+): Promise<ProfileSelectionSnapshot> {
+  return invoke<ProfileSelectionSnapshot>('set_selection_mode', { profileId, mode })
+}
+
+export async function apiTriggerAutoSelectNow(profileId: string): Promise<ProfileSelectionSnapshot> {
+  return invoke<ProfileSelectionSnapshot>('trigger_auto_select_now', { profileId })
+}
+
 // --- Phase 4: Windows System Proxy, Autostart & TUN ---
 
 export async function apiGetSystemProxyStatus(): Promise<SystemProxyStatus> {
@@ -361,6 +378,12 @@ export async function onDelayUpdate(
   handler: (payload: ProfileDelayTaskSnapshot) => void,
 ): Promise<UnlistenFn> {
   return listen<ProfileDelayTaskSnapshot>('vectra://delay-update', (e) => handler(e.payload))
+}
+
+export async function onSelectionChanged(
+  handler: (payload: ProfileSelectionSnapshot) => void,
+): Promise<UnlistenFn> {
+  return listen<ProfileSelectionSnapshot>('vectra://selection-changed', (e) => handler(e.payload))
 }
 
 // --- Native File Dialogs ---

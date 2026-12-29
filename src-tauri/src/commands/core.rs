@@ -1,3 +1,4 @@
+use crate::core::auto_selector::ProfileSelectionSnapshot;
 use crate::core::delay_tester::ProfileDelayTaskSnapshot;
 use crate::core::proxy_core::{
     ConnectionStateSnapshot, LiveConnectionsSnapshot, LiveProxyGroup, LiveRuleItem, ProxyCore,
@@ -168,4 +169,28 @@ pub async fn test_profile_node_delay(
 #[tauri::command]
 pub fn cancel_profile_delay_test(core: State<'_, Arc<ProxyCore>>, profile_id: String) {
     core.cancel_profile_delay_test(&profile_id);
+}
+
+#[tauri::command]
+pub fn get_selection_states(core: State<'_, Arc<ProxyCore>>) -> Vec<ProfileSelectionSnapshot> {
+    core.get_all_selection_states()
+}
+
+#[tauri::command]
+pub async fn set_selection_mode(
+    core: State<'_, Arc<ProxyCore>>,
+    profile_id: String,
+    mode: String,
+) -> AppResult<ProfileSelectionSnapshot> {
+    core.inner().set_selection_mode(&profile_id, &mode).await
+}
+
+#[tauri::command]
+pub async fn trigger_auto_select_now(
+    core: State<'_, Arc<ProxyCore>>,
+    profile_id: String,
+) -> AppResult<ProfileSelectionSnapshot> {
+    core.inner()
+        .evaluate_and_apply_auto_select(&profile_id, true, true)
+        .await
 }

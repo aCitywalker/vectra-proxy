@@ -7,6 +7,17 @@ export type ConnectionStatus =
 
 export type ProxyMode = 'rule' | 'global' | 'direct'
 
+export type SelectionMode = 'auto' | 'manual'
+
+export type AutoSelectStatus =
+  | 'idle'
+  | 'selecting'
+  | 'selected'
+  | 'waiting_for_test'
+  | 'no_available'
+  | 'switch_failed'
+  | 'manual'
+
 export type ThemePreference = 'system' | 'light' | 'dark'
 
 export type LanguagePreference = 'zh-CN' | 'en-US'
@@ -100,6 +111,8 @@ export interface ConnectionStateSnapshot {
   activeProfileId: string | null
   activeProfileName: string | null
   activeNode: string | null
+  activeNodeDelayMs: number | null
+  selectionMode: SelectionMode
   mode: ProxyMode
   connectedSince: number | null
   error: string | null
@@ -207,6 +220,19 @@ export interface ProfileDelayTaskSnapshot {
   failed: number
   error: string | null
   results: Record<string, NodeDelayEntry>
+}
+
+export interface ProfileSelectionSnapshot {
+  profileId: string
+  mode: SelectionMode
+  autoStatus: AutoSelectStatus
+  targetGroup: string | null
+  activeNode: string | null
+  activeNodeDelayMs: number | null
+  manualNode: string | null
+  autoNode: string | null
+  message: string | null
+  lastSwitchedAt: number | null
 }
 
 export interface ProxyNode {

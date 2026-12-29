@@ -1,4 +1,5 @@
 use crate::config::manager::ConfigManager;
+use crate::core::proxy_core::ProxyCore;
 use crate::utils::error::AppResult;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,10 +15,11 @@ pub fn get_proxy_selections(
 
 #[tauri::command]
 pub fn save_proxy_selection(
-    mgr: State<'_, Arc<ConfigManager>>,
+    core: State<'_, Arc<ProxyCore>>,
     profile_id: String,
     group_name: String,
     selected_node: String,
 ) -> AppResult<()> {
-    mgr.save_proxy_selection(&profile_id, &group_name, &selected_node)
+    core.record_manual_offline_selection(&profile_id, &group_name, &selected_node)?;
+    Ok(())
 }

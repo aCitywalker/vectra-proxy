@@ -1,3 +1,4 @@
+use crate::core::auto_selector::{CandidateMetric, NodeDelaySample};
 use crate::database::models::ParsedProxyNode;
 use crate::database::{logs_repo, profiles_repo, DataPaths, Database};
 use crate::proxy::api_client::{DelayTestResult, MihomoApiClient};
@@ -6,7 +7,7 @@ use crate::proxy::runtime_config::RuntimeConfigBuilder;
 use crate::utils::error::{AppError, AppResult};
 use chrono::Utc;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,51 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const AUTO_TEST_CONCURRENCY: usize = 6;
 const DEFAULT_DELAY_TIMEOUT_MS: u32 = 5000;
+const MAX_NODE_HISTORY_SAMPLES: usize = 5;
+
+#[derive(Debug, Clone, Default)]
+struct NodeHistoryRecord {
+    latest_status: String,
+    latest_delay_ms: Option<u32>,
+    latest_updated_at: i64,
+    consecutive_failures: u32,
+    samples: VecDeque<NodeDelaySample>,
+}
+
+impl NodeHistoryRecord {
+    fn push_sample(&mut self, status: &str, delay_ms: Option<u32>, tested_at: i64) {
+        self.latest_status = status.to_string();
+        self.latest_delay_ms = delay_ms;
+        self.latest_updated_at = tested_at;
+        if status == "ok" && delay_ms.is_some_and(|d| d > 0) {
+            self.consecutive_failures = 0;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        }
+        if self.samples.len() >= MAX_NODE_HISTORY_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(NodeDelaySample {
+            status: status.to_string(),
+            delay_ms,
+            tested_at,
+        });
+    }
+
+    fn to_candidate_metric(&self, node_name: &str) -> CandidateMetric {
+        CandidateMetric {
+            node_name: node_name.to_string(),
+            latest_status: self.latest_status.clone(),
+            latest_delay_ms: self.latest_delay_ms,
+            latest_updated_at: self.latest_updated_at,
+            consecutive_failures: self.consecutive_failures,
+            recent_samples: self.samples.iter().cloned().collect(),
+        }
+    }
+}
+
+/// Callback fired ONCE when a full batch delay test completes for a `profile_id`.
+pub type BatchCompleteCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Built-in Clash/Mihomo virtual policies that should not be latency-probed as remote nodes.
 fn is_builtin_policy(name: &str) -> bool {
@@ -141,8 +187,10 @@ pub struct DelayTestManager {
     db: Arc<Database>,
     paths: DataPaths,
     on_update: DelayEventCallback,
+    on_batch_complete: Arc<Mutex<Option<BatchCompleteCallback>>>,
     lookup_live_api: LiveApiLookup,
     tasks: Arc<Mutex<HashMap<String, InternalProfileDelayState>>>,
+    history: Arc<Mutex<HashMap<String, HashMap<String, NodeHistoryRecord>>>>,
     inflight_nodes: Arc<Mutex<HashSet<(String, String)>>>,
     probe_exec_lock: Arc<AsyncMutex<()>>,
     active_probe: Arc<Mutex<Option<ActiveProbeHandle>>>,
@@ -159,12 +207,57 @@ impl DelayTestManager {
             db,
             paths,
             on_update,
+            on_batch_complete: Arc::new(Mutex::new(None)),
             lookup_live_api,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            history: Arc::new(Mutex::new(HashMap::new())),
             inflight_nodes: Arc::new(Mutex::new(HashSet::new())),
             probe_exec_lock: Arc::new(AsyncMutex::new(())),
             active_probe: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn set_batch_complete_callback(&self, cb: BatchCompleteCallback) {
+        if let Ok(mut guard) = self.on_batch_complete.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn is_profile_testing(&self, profile_id: &str) -> bool {
+        self.tasks
+            .lock()
+            .unwrap()
+            .get(profile_id)
+            .is_some_and(|s| s.status == "running")
+    }
+
+    /// Returns per-profile isolated candidate delay metrics (including recent history &
+    /// consecutive failure count) for the AutoSelector engine.
+    pub fn get_candidate_metrics(&self, profile_id: &str) -> HashMap<String, CandidateMetric> {
+        let guard = self.history.lock().unwrap();
+        let Some(map) = guard.get(profile_id) else {
+            return HashMap::new();
+        };
+        map.iter()
+            .map(|(name, rec)| (name.clone(), rec.to_candidate_metric(name)))
+            .collect()
+    }
+
+    /// Records a completed node delay measurement into the per-profile history window.
+    pub fn record_node_measurement(
+        &self,
+        profile_id: &str,
+        node_name: &str,
+        status: &str,
+        delay_ms: Option<u32>,
+        tested_at: i64,
+    ) {
+        let mut hist = self.history.lock().unwrap();
+        let profile_map = hist.entry(profile_id.to_string()).or_default();
+        profile_map
+            .entry(node_name.to_string())
+            .or_default()
+            .push_sample(status, delay_ms, tested_at);
     }
 
     /// Returns all per-profile delay-test snapshots currently held in memory.
@@ -179,7 +272,7 @@ impl DelayTestManager {
         guard.get(profile_id).map(|s| s.to_snapshot())
     }
 
-    /// Cancels and removes delay-test state for a deleted profile.
+    /// Cancels and removes delay-test state and history for a deleted profile.
     pub fn cancel_and_remove_profile(&self, profile_id: &str) {
         let mut guard = self.tasks.lock().unwrap();
         if let Some(prev) = guard.remove(profile_id) {
@@ -187,12 +280,13 @@ impl DelayTestManager {
                 let _ = tx.send(true);
             }
         }
+        self.history.lock().unwrap().remove(profile_id);
         let mut inflight = self.inflight_nodes.lock().unwrap();
         inflight.retain(|(pid, _)| pid != profile_id);
     }
 
-    /// Cancels any active task for a specific profile (e.g., before formal connect transitions
-    /// or when replacing a task) without removing already completed results.
+    /// Cancels any active task for a specific profile (e.g., before formal disconnect or
+    /// when replacing a task) without removing already completed results.
     pub fn cancel_profile_task(&self, profile_id: &str) {
         let mut guard = self.tasks.lock().unwrap();
         if let Some(state) = guard.get_mut(profile_id) {
@@ -205,6 +299,24 @@ impl DelayTestManager {
                 drop(guard);
                 (self.on_update)(&snap);
             }
+        }
+    }
+
+    /// Cancels `profile_id`'s task and waits on `probe_exec_lock` so any in-flight ephemeral probe
+    /// startup finishes bailing out and no lingering `mihomo.exe` handle survives a disconnect.
+    pub async fn cancel_profile_task_and_wait_probe(&self, profile_id: &str) {
+        self.cancel_profile_task(profile_id);
+        // Stop any already-registered probe first
+        let probe_to_stop = self.active_probe.lock().unwrap().take();
+        if let Some(h) = probe_to_stop {
+            h.stop_and_cleanup().await;
+        }
+        // Synchronize with `probe_exec_lock` to ensure no concurrent `start_ephemeral_probe_core`
+        // is still mid-spawn for the cancelled task
+        let _lock = self.probe_exec_lock.lock().await;
+        let probe_after = self.active_probe.lock().unwrap().take();
+        if let Some(h) = probe_after {
+            h.stop_and_cleanup().await;
         }
     }
 
@@ -394,6 +506,13 @@ impl DelayTestManager {
         };
 
         let done_at = Utc::now().timestamp_millis();
+        self.record_node_measurement(
+            profile_id,
+            node_name,
+            &result.status,
+            result.delay_ms,
+            done_at,
+        );
         {
             let mut guard = self.tasks.lock().unwrap();
             if let Some(state) = guard.get_mut(profile_id) {
@@ -463,6 +582,13 @@ impl DelayTestManager {
         let now = Utc::now().timestamp_millis();
 
         let initial_snap = {
+            if reset_existing_results {
+                // Prune history entries for nodes that were removed in a refreshed subscription
+                let valid_set: HashSet<&str> = node_names.iter().map(String::as_str).collect();
+                if let Some(pmap) = self.history.lock().unwrap().get_mut(&profile_id) {
+                    pmap.retain(|k, _| valid_set.contains(k.as_str()));
+                }
+            }
             let mut guard = self.tasks.lock().unwrap();
             let mut results = if reset_existing_results {
                 HashMap::new()
@@ -573,6 +699,10 @@ impl DelayTestManager {
             } else {
                 match self.start_ephemeral_probe_core(&profile_id, &raw_yaml_path).await {
                     Ok((api, handle)) => {
+                        if *cancel_rx.borrow() || !self.is_current_task(&profile_id, &task_id) {
+                            handle.stop_and_cleanup().await;
+                            return;
+                        }
                         *self.active_probe.lock().unwrap() = Some(handle);
                         (Some(guard), api, true)
                     }
@@ -689,6 +819,10 @@ impl DelayTestManager {
                         profile_name, snap.succeeded, snap.total, snap.failed
                     ),
                 );
+                let cb = self.on_batch_complete.lock().ok().and_then(|g| g.clone());
+                if let Some(callback) = cb {
+                    callback(profile_id);
+                }
             }
         }
     }
@@ -721,6 +855,7 @@ impl DelayTestManager {
                 return;
             }
 
+            let now = Utc::now().timestamp_millis();
             state.results.insert(
                 node_name.to_string(),
                 NodeDelayEntry {
@@ -728,11 +863,12 @@ impl DelayTestManager {
                     status: status.to_string(),
                     delay_ms,
                     message,
-                    updated_at: Utc::now().timestamp_millis(),
+                    updated_at: now,
                 },
             );
 
             if is_terminal {
+                self.record_node_measurement(profile_id, node_name, status, delay_ms, now);
                 state.completed += 1;
                 if status == "ok" {
                     state.succeeded += 1;

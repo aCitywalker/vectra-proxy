@@ -59,6 +59,13 @@ impl CoreEventSink for TauriEventSink {
     fn emit_delay_update(&self, snapshot: &crate::core::delay_tester::ProfileDelayTaskSnapshot) {
         let _ = self.app.emit("vectra://delay-update", snapshot);
     }
+
+    fn emit_selection_changed(
+        &self,
+        snapshot: &crate::core::auto_selector::ProfileSelectionSnapshot,
+    ) {
+        let _ = self.app.emit("vectra://selection-changed", snapshot);
+    }
 }
 
 /// Standalone emergency recovery CLI (`Vectra.exe --restore-proxy`):
@@ -276,6 +283,9 @@ pub fn run() {
             commands::core::start_profile_delay_test,
             commands::core::test_profile_node_delay,
             commands::core::cancel_profile_delay_test,
+            commands::core::get_selection_states,
+            commands::core::set_selection_mode,
+            commands::core::trigger_auto_select_now,
             commands::system::get_system_proxy_status,
             commands::system::set_system_proxy_enabled,
             commands::system::restore_system_proxy_manual,

@@ -1,11 +1,15 @@
 use crate::config::manager::ConfigManager;
+use crate::core::auto_selector::{
+    evaluate_best_node, AutoSelectError, ProfileSelectionSnapshot, DELAY_EXPIRY_MS,
+};
 use crate::core::delay_tester::{
     DelayEventCallback, DelayTestManager, LiveApiLookup, ProfileDelayTaskSnapshot,
 };
 use crate::core::sysproxy_mgr::{RestoreOutcome, SystemProxyManager, SystemProxyStatus};
 use crate::database::logs_repo;
 use crate::database::runtime_state_repo::{
-    add_history_traffic, get_or_create_api_secret, load_history_traffic,
+    add_history_traffic, get_or_create_api_secret, load_all_selection_modes, load_history_traffic,
+    remove_profile_selection_mode, save_profile_selection_mode, PersistedProfileSelectionMode,
 };
 use crate::database::{DataPaths, Database};
 use crate::platform::SecretStore;
@@ -63,6 +67,8 @@ pub struct ConnectionStateSnapshot {
     pub active_profile_id: Option<String>,
     pub active_profile_name: Option<String>,
     pub active_node: Option<String>,
+    pub active_node_delay_ms: Option<u32>,
+    pub selection_mode: String,
     pub mode: String,
     pub connected_since: Option<i64>,
     pub error: Option<String>,
@@ -134,6 +140,7 @@ pub trait CoreEventSink: Send + Sync {
     fn emit_traffic(&self, traffic: &TrafficEventPayload);
     fn emit_log(&self, log: &CoreLogLine);
     fn emit_delay_update(&self, _snapshot: &ProfileDelayTaskSnapshot) {}
+    fn emit_selection_changed(&self, _snapshot: &ProfileSelectionSnapshot) {}
 }
 
 pub struct NoopEventSink;
@@ -163,6 +170,9 @@ pub struct ProxyCore {
     process_mgr: Arc<MihomoProcessManager>,
     sysproxy_mgr: Arc<SystemProxyManager>,
     delay_tester: Arc<DelayTestManager>,
+    selection_modes: Arc<Mutex<HashMap<String, PersistedProfileSelectionMode>>>,
+    selection_runtime: Arc<Mutex<HashMap<String, ProfileSelectionSnapshot>>>,
+    selection_generations: Arc<Mutex<HashMap<String, u64>>>,
     sink: Arc<dyn CoreEventSink>,
     state: Arc<Mutex<ConnectionStateSnapshot>>,
     session_traffic: Arc<Mutex<(u64, u64)>>,
@@ -212,6 +222,26 @@ impl ProxyCore {
             .map(|s| s.proxy_mode)
             .unwrap_or_else(|_| "rule".to_string());
 
+        let persisted_modes = load_all_selection_modes(&db).unwrap_or_default();
+        let initial_selection_mode = config_mgr
+            .list_profiles()
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.is_active))
+            .map(|p| {
+                if let Some(m) = persisted_modes.get(&p.id) {
+                    m.mode.clone()
+                } else if config_mgr
+                    .get_proxy_selections(&p.id)
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+                {
+                    "manual".to_string()
+                } else {
+                    "auto".to_string()
+                }
+            })
+            .unwrap_or_else(|| "auto".to_string());
+
         let initial_state = ConnectionStateSnapshot {
             status: ConnectionStatus::Disconnected,
             core_running: false,
@@ -232,6 +262,8 @@ impl ProxyCore {
             active_profile_id: None,
             active_profile_name: None,
             active_node: None,
+            active_node_delay_ms: None,
+            selection_mode: initial_selection_mode,
             mode: initial_mode,
             connected_since: None,
             error: None,
@@ -265,13 +297,26 @@ impl ProxyCore {
             config_mgr,
             process_mgr,
             sysproxy_mgr,
-            delay_tester,
+            delay_tester: Arc::clone(&delay_tester),
+            selection_modes: Arc::new(Mutex::new(persisted_modes)),
+            selection_runtime: Arc::new(Mutex::new(HashMap::new())),
+            selection_generations: Arc::new(Mutex::new(HashMap::new())),
             sink,
             state: Arc::new(Mutex::new(initial_state)),
             session_traffic: Arc::new(Mutex::new((0, 0))),
             session,
             op_lock: AsyncMutex::new(()),
         });
+
+        // Wire once-per-batch auto-selection evaluation (using Weak<ProxyCore> to avoid ref cycles)
+        let weak_core = Arc::downgrade(&core);
+        delay_tester.set_batch_complete_callback(Arc::new(move |profile_id: String| {
+            if let Some(strong_core) = weak_core.upgrade() {
+                tokio::spawn(async move {
+                    let _ = strong_core.on_delay_batch_completed(&profile_id).await;
+                });
+            }
+        }));
 
         // If binary exists without a matching cached fingerprint (first run or file changed),
         // trigger non-blocking asynchronous SHA-256 verification right away!
@@ -773,14 +818,70 @@ impl ProxyCore {
             }
         }
 
-        // 11. Apply persisted node selections
-        for (group_name, selected_node) in &inputs.saved_selections {
-            let _ = api.select_proxy(group_name, selected_node).await;
+        // 11. Apply node selection respecting `auto` vs `manual` mode strictly
+        let persisted_sel_mode = self.ensure_profile_selection_record(&inputs.profile_id);
+        let mut need_fresh_auto_test = false;
+        let mut resolved_auto_delay: Option<u32> = None;
+
+        if persisted_sel_mode.mode == "auto" {
+            if let Ok((target_group, eligible_nodes)) =
+                self.resolve_profile_selector_target(&inputs.profile_id)
+            {
+                let metrics = self.delay_tester.get_candidate_metrics(&inputs.profile_id);
+                let now_ms = Utc::now().timestamp_millis();
+                match evaluate_best_node(
+                    &eligible_nodes,
+                    &metrics,
+                    persisted_sel_mode.auto_node.as_deref(),
+                    persisted_sel_mode.last_auto_switch_at,
+                    now_ms,
+                ) {
+                    Ok(decision) => {
+                        if api.select_proxy(&target_group, &decision.selected_node).await.is_ok() {
+                            resolved_auto_delay = Some(decision.delay_ms);
+                            let mut updated = persisted_sel_mode.clone();
+                            updated.target_group = Some(target_group.clone());
+                            updated.auto_node = Some(decision.selected_node.clone());
+                            updated.last_auto_switch_at = Some(now_ms);
+                            updated.updated_at = now_ms;
+                            self.persist_selection_record(&inputs.profile_id, updated);
+                            self.publish_selection_snapshot(ProfileSelectionSnapshot {
+                                profile_id: inputs.profile_id.clone(),
+                                mode: "auto".to_string(),
+                                auto_status: "selected".to_string(),
+                                target_group: Some(target_group),
+                                active_node: Some(decision.selected_node.clone()),
+                                active_node_delay_ms: Some(decision.delay_ms),
+                                manual_node: persisted_sel_mode.manual_node.clone(),
+                                auto_node: Some(decision.selected_node.clone()),
+                                message: Some(format!("已选择 {}", decision.selected_node)),
+                                last_switched_at: Some(now_ms),
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // No fresh/valid measurements yet (e.g., right after app restart):
+                        // do NOT trust stale measurements; trigger a fresh delay test on the live API!
+                        need_fresh_auto_test = true;
+                    }
+                }
+            }
+        } else {
+            // Manual mode: strictly apply user's persisted manual selections
+            for (group_name, selected_node) in &inputs.saved_selections {
+                let _ = api.select_proxy(group_name, selected_node).await;
+            }
         }
+
         let groups = build_live_groups(&api, &inputs.profile_id, &self.config_mgr)
             .await
             .unwrap_or_default();
         let active_node = resolve_active_node_label(&inputs.settings.proxy_mode, &groups);
+        let active_node_delay_ms = resolved_auto_delay.or_else(|| {
+            active_node
+                .as_deref()
+                .and_then(|n| self.lookup_fresh_node_delay(&inputs.profile_id, n))
+        });
 
         // 12. If user enabled System Proxy preference (and not strictly TUN-only error), apply safely with snapshot!
         let mut sysproxy_enabled = false;
@@ -847,10 +948,28 @@ impl ProxyCore {
             s.active_profile_id = Some(inputs.profile_id.clone());
             s.active_profile_name = Some(inputs.profile_name.clone());
             s.active_node = active_node;
+            s.active_node_delay_ms = active_node_delay_ms;
+            s.selection_mode = persisted_sel_mode.mode.clone();
             s.mode = inputs.settings.proxy_mode.clone();
             s.connected_since = Some(connected_at);
             s.error = None;
         });
+
+        if need_fresh_auto_test && !self.delay_tester.is_profile_testing(&inputs.profile_id) {
+            let _ = self.delay_tester.schedule_auto_test(&inputs.profile_id, 5000);
+            self.publish_selection_snapshot(ProfileSelectionSnapshot {
+                profile_id: inputs.profile_id.clone(),
+                mode: "auto".to_string(),
+                auto_status: "waiting_for_test".to_string(),
+                target_group: persisted_sel_mode.target_group.clone(),
+                active_node: self.get_state().active_node,
+                active_node_delay_ms: None,
+                manual_node: persisted_sel_mode.manual_node.clone(),
+                auto_node: persisted_sel_mode.auto_node.clone(),
+                message: Some("正在测速，完成后将自动选择".to_string()),
+                last_switched_at: persisted_sel_mode.last_auto_switch_at,
+            });
+        }
 
         let _ = logs_repo::append_log(
             &self.db,
@@ -892,7 +1011,20 @@ impl ProxyCore {
             }
         };
 
-        // 2. Cancel background WebSocket traffic & health task cleanly, and close TUN gracefully first
+        // 2. Cancel any active session-triggered delay-test/auto-select BEFORE dropping `session`
+        //    so workers never fall back to spawning an ephemeral probe core during disconnect!
+        let active_pid_for_cancel = {
+            self.session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.profile_id.clone())
+        };
+        if let Some(pid) = active_pid_for_cancel {
+            self.bump_selection_generation(&pid);
+            self.delay_tester.cancel_profile_task_and_wait_probe(&pid).await;
+        }
+
         let mut was_tun_active = false;
         if let Some(sess) = self.session.lock().await.take() {
             was_tun_active = sess.tun_active;
@@ -1021,6 +1153,584 @@ impl ProxyCore {
 
     pub fn remove_profile_delay_state(&self, profile_id: &str) {
         self.delay_tester.cancel_and_remove_profile(profile_id);
+        self.bump_selection_generation(profile_id);
+        self.selection_modes.lock().unwrap().remove(profile_id);
+        self.selection_runtime.lock().unwrap().remove(profile_id);
+        let _ = remove_profile_selection_mode(&self.db, profile_id);
+    }
+
+    /// Exposes the underlying `DelayTestManager` for deterministic integration testing.
+    pub fn delay_tester(&self) -> &Arc<DelayTestManager> {
+        &self.delay_tester
+    }
+
+    // --- Auto-Select Best Node & Manual Override State Machine ---
+
+    fn bump_selection_generation(&self, profile_id: &str) -> u64 {
+        let mut gens = self.selection_generations.lock().unwrap();
+        let next = gens.get(profile_id).copied().unwrap_or(0).wrapping_add(1);
+        gens.insert(profile_id.to_string(), next);
+        next
+    }
+
+    fn current_selection_generation(&self, profile_id: &str) -> u64 {
+        self.selection_generations
+            .lock()
+            .unwrap()
+            .get(profile_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Resolves the primary Mihomo `Selector` group and its eligible physical nodes for `profile_id`.
+    /// Never modifies raw subscription YAML and never injects cyclic proxy groups.
+    pub fn resolve_profile_selector_target(
+        &self,
+        profile_id: &str,
+    ) -> AppResult<(String, Vec<String>)> {
+        let preview = self.config_mgr.get_profile_nodes_preview(profile_id)?;
+        let physical_set: std::collections::HashSet<&str> = preview
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .filter(|name| {
+                !matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+                )
+            })
+            .collect();
+
+        // 1. Prefer the first Selector (`select`) group whose members include physical nodes
+        for group in &preview.groups {
+            if group.group_type.eq_ignore_ascii_case("select")
+                || group.group_type.eq_ignore_ascii_case("selector")
+            {
+                let mut seen = std::collections::HashSet::new();
+                let eligible: Vec<String> = group
+                    .proxies
+                    .iter()
+                    .filter(|p| physical_set.contains(p.as_str()) && seen.insert((*p).clone()))
+                    .cloned()
+                    .collect();
+                if !eligible.is_empty() {
+                    return Ok((group.name.clone(), eligible));
+                }
+            }
+        }
+
+        // 2. Fallback for flat profiles without custom `select` groups -> Mihomo built-in GLOBAL
+        let mut seen = std::collections::HashSet::new();
+        let fallback_nodes: Vec<String> = preview
+            .nodes
+            .iter()
+            .filter(|n| physical_set.contains(n.name.as_str()) && seen.insert(n.name.clone()))
+            .map(|n| n.name.clone())
+            .collect();
+        Ok(("GLOBAL".to_string(), fallback_nodes))
+    }
+
+    fn ensure_profile_selection_record(&self, profile_id: &str) -> PersistedProfileSelectionMode {
+        if let Some(existing) = self.selection_modes.lock().unwrap().get(profile_id).cloned() {
+            return existing;
+        }
+        // Backwards compatibility: existing profiles that already have saved manual selections
+        // start in `manual` mode so upgrades never override user choices; newly imported profiles
+        // default to `auto` mode.
+        let saved_manual = self
+            .config_mgr
+            .get_proxy_selections(profile_id)
+            .ok()
+            .and_then(|map| {
+                self.resolve_profile_selector_target(profile_id)
+                    .ok()
+                    .and_then(|(grp, _)| map.get(&grp).cloned().map(|n| (grp, n)))
+                    .or_else(|| map.into_iter().next())
+            });
+        let target_group = self
+            .resolve_profile_selector_target(profile_id)
+            .ok()
+            .map(|(g, _)| g);
+
+        let (mode, grp, manual_node) = match saved_manual {
+            Some((g, n)) => ("manual".to_string(), Some(g), Some(n)),
+            None => ("auto".to_string(), target_group, None),
+        };
+        let rec = PersistedProfileSelectionMode {
+            mode,
+            target_group: grp,
+            manual_node,
+            auto_node: None,
+            last_auto_switch_at: None,
+            updated_at: Utc::now().timestamp_millis(),
+        };
+        self.selection_modes
+            .lock()
+            .unwrap()
+            .insert(profile_id.to_string(), rec.clone());
+        rec
+    }
+
+    fn persist_selection_record(&self, profile_id: &str, rec: PersistedProfileSelectionMode) {
+        self.selection_modes
+            .lock()
+            .unwrap()
+            .insert(profile_id.to_string(), rec.clone());
+        let _ = save_profile_selection_mode(&self.db, profile_id, &rec);
+    }
+
+    fn lookup_fresh_node_delay(&self, profile_id: &str, node_name: &str) -> Option<u32> {
+        let metrics = self.delay_tester.get_candidate_metrics(profile_id);
+        let m = metrics.get(node_name)?;
+        if m.latest_status != "ok" {
+            return None;
+        }
+        let now = Utc::now().timestamp_millis();
+        if now.saturating_sub(m.latest_updated_at) > DELAY_EXPIRY_MS {
+            return None;
+        }
+        m.latest_delay_ms.filter(|&d| d > 0)
+    }
+
+    fn publish_selection_snapshot(&self, snap: ProfileSelectionSnapshot) {
+        self.selection_runtime
+            .lock()
+            .unwrap()
+            .insert(snap.profile_id.clone(), snap.clone());
+        self.sink.emit_selection_changed(&snap);
+
+        // Keep Overview state synchronized when this profile is currently active/running
+        let is_current_active = {
+            let st = self.state.lock().unwrap();
+            st.active_profile_id.as_deref() == Some(snap.profile_id.as_str())
+                || (st.active_profile_id.is_none()
+                    && self
+                        .config_mgr
+                        .list_profiles()
+                        .ok()
+                        .and_then(|l| l.into_iter().find(|p| p.is_active))
+                        .is_some_and(|p| p.id == snap.profile_id))
+        };
+        if is_current_active {
+            self.update_state(|s| {
+                s.selection_mode = snap.mode.clone();
+                if snap.active_node.is_some() && !s.mode.eq_ignore_ascii_case("direct") {
+                    s.active_node = snap.active_node.clone();
+                }
+                s.active_node_delay_ms = snap.active_node_delay_ms;
+            });
+        }
+    }
+
+    pub fn get_profile_selection_state(&self, profile_id: &str) -> ProfileSelectionSnapshot {
+        let rec = self.ensure_profile_selection_record(profile_id);
+        if let Some(mut cached) = self
+            .selection_runtime
+            .lock()
+            .unwrap()
+            .get(profile_id)
+            .cloned()
+        {
+            cached.mode = rec.mode.clone();
+            cached.manual_node = rec.manual_node.clone();
+            cached.auto_node = rec.auto_node.clone();
+            if let Some(ref node) = cached.active_node {
+                cached.active_node_delay_ms = self.lookup_fresh_node_delay(profile_id, node);
+            }
+            return cached;
+        }
+
+        let active_node = if rec.mode == "manual" {
+            rec.manual_node.clone()
+        } else {
+            rec.auto_node.clone()
+        };
+        let delay = active_node
+            .as_deref()
+            .and_then(|n| self.lookup_fresh_node_delay(profile_id, n));
+        let (auto_status, message) = if rec.mode == "manual" {
+            ("manual".to_string(), Some("当前使用手动选择".to_string()))
+        } else if self.delay_tester.is_profile_testing(profile_id) {
+            (
+                "waiting_for_test".to_string(),
+                Some("正在测速，完成后将自动选择".to_string()),
+            )
+        } else if let Some(ref n) = active_node {
+            if delay.is_some() {
+                ("selected".to_string(), Some(format!("已选择 {n}")))
+            } else {
+                (
+                    "idle".to_string(),
+                    Some("测速结果已过期或尚未测速，建议重新测速确认".to_string()),
+                )
+            }
+        } else {
+            ("idle".to_string(), None)
+        };
+
+        ProfileSelectionSnapshot {
+            profile_id: profile_id.to_string(),
+            mode: rec.mode,
+            auto_status,
+            target_group: rec.target_group,
+            active_node,
+            active_node_delay_ms: delay,
+            manual_node: rec.manual_node,
+            auto_node: rec.auto_node,
+            message,
+            last_switched_at: rec.last_auto_switch_at,
+        }
+    }
+
+    pub fn get_all_selection_states(&self) -> Vec<ProfileSelectionSnapshot> {
+        let Ok(profiles) = self.config_mgr.list_profiles() else {
+            return Vec::new();
+        };
+        profiles
+            .into_iter()
+            .map(|p| self.get_profile_selection_state(&p.id))
+            .collect()
+    }
+
+    /// Switches a profile explicitly between `"auto"` and `"manual"` selection mode.
+    /// Enabling `"auto"` immediately evaluates fresh measurements or triggers a background delay test
+    /// (never picks a random node when no valid measurements exist).
+    pub async fn set_selection_mode(
+        self: &Arc<Self>,
+        profile_id: &str,
+        mode: &str,
+    ) -> AppResult<ProfileSelectionSnapshot> {
+        if !matches!(mode, "auto" | "manual") {
+            return Err(AppError::new("INVALID_SELECTION_MODE", "不支持的节点选择模式"));
+        }
+
+        let mut rec = self.ensure_profile_selection_record(profile_id);
+        let target_group = self
+            .resolve_profile_selector_target(profile_id)
+            .ok()
+            .map(|(g, _)| g)
+            .or_else(|| rec.target_group.clone());
+
+        self.bump_selection_generation(profile_id);
+        rec.mode = mode.to_string();
+        rec.target_group = target_group.clone();
+        rec.updated_at = Utc::now().timestamp_millis();
+        self.persist_selection_record(profile_id, rec.clone());
+
+        if mode == "manual" {
+            let active_node = rec.manual_node.clone().or_else(|| rec.auto_node.clone());
+            // If connected on this profile and user has a remembered manual node, apply it cleanly
+            if let Some(ref manual_n) = rec.manual_node {
+                if let Some(ref grp) = target_group {
+                    let live_api = {
+                        let guard = self.session.lock().await;
+                        guard
+                            .as_ref()
+                            .filter(|s| s.profile_id == profile_id)
+                            .map(|s| s.api.clone())
+                    };
+                    if let Some(api) = live_api {
+                        let _ = api.select_proxy(grp, manual_n).await;
+                    }
+                }
+            }
+            let delay = active_node
+                .as_deref()
+                .and_then(|n| self.lookup_fresh_node_delay(profile_id, n));
+            let snap = ProfileSelectionSnapshot {
+                profile_id: profile_id.to_string(),
+                mode: "manual".to_string(),
+                auto_status: "manual".to_string(),
+                target_group,
+                active_node,
+                active_node_delay_ms: delay,
+                manual_node: rec.manual_node,
+                auto_node: rec.auto_node,
+                message: Some("当前使用手动选择".to_string()),
+                last_switched_at: rec.last_auto_switch_at,
+            };
+            self.publish_selection_snapshot(snap.clone());
+            return Ok(snap);
+        }
+
+        // Switching to `auto` mode
+        self.evaluate_and_apply_auto_select(profile_id, true, true)
+            .await
+    }
+
+    /// Invoked once per completed delay-test round by `DelayTestManager`.
+    /// Strict no-op when the profile is in `manual` mode!
+    pub async fn on_delay_batch_completed(
+        self: &Arc<Self>,
+        profile_id: &str,
+    ) -> AppResult<Option<ProfileSelectionSnapshot>> {
+        let rec = self.ensure_profile_selection_record(profile_id);
+        if rec.mode != "auto" {
+            // Manual mode: update active node delay display if needed, NEVER change selected node!
+            let snap = self.get_profile_selection_state(profile_id);
+            self.publish_selection_snapshot(snap.clone());
+            return Ok(Some(snap));
+        }
+        let snap = self
+            .evaluate_and_apply_auto_select(profile_id, false, false)
+            .await?;
+        Ok(Some(snap))
+    }
+
+    /// Evaluates candidate nodes for `profile_id` in `auto` mode and applies the chosen node
+    /// via Mihomo API (if currently connected to `profile_id`) or persists it for next connect.
+    ///
+    /// - `ignore_cooldown`: true when user explicitly clicks "Auto Select"
+    /// - `trigger_test_if_missing`: true when user explicitly enables "Auto Select" with stale/empty data
+    pub async fn evaluate_and_apply_auto_select(
+        self: &Arc<Self>,
+        profile_id: &str,
+        ignore_cooldown: bool,
+        trigger_test_if_missing: bool,
+    ) -> AppResult<ProfileSelectionSnapshot> {
+        let rec = self.ensure_profile_selection_record(profile_id);
+        if rec.mode != "auto" {
+            return Ok(self.get_profile_selection_state(profile_id));
+        }
+
+        let start_gen = self.current_selection_generation(profile_id);
+        let (target_group, eligible_nodes) = self.resolve_profile_selector_target(profile_id)?;
+
+        // If a delay test is actively running and user just clicked Auto, wait cleanly for batch finish
+        if trigger_test_if_missing && self.delay_tester.is_profile_testing(profile_id) {
+            let snap = ProfileSelectionSnapshot {
+                profile_id: profile_id.to_string(),
+                mode: "auto".to_string(),
+                auto_status: "waiting_for_test".to_string(),
+                target_group: Some(target_group),
+                active_node: rec.auto_node.clone(),
+                active_node_delay_ms: rec
+                    .auto_node
+                    .as_deref()
+                    .and_then(|n| self.lookup_fresh_node_delay(profile_id, n)),
+                manual_node: rec.manual_node.clone(),
+                auto_node: rec.auto_node.clone(),
+                message: Some("正在测速，完成后将自动选择".to_string()),
+                last_switched_at: rec.last_auto_switch_at,
+            };
+            self.publish_selection_snapshot(snap.clone());
+            return Ok(snap);
+        }
+
+        self.publish_selection_snapshot(ProfileSelectionSnapshot {
+            profile_id: profile_id.to_string(),
+            mode: "auto".to_string(),
+            auto_status: "selecting".to_string(),
+            target_group: Some(target_group.clone()),
+            active_node: rec.auto_node.clone(),
+            active_node_delay_ms: rec
+                .auto_node
+                .as_deref()
+                .and_then(|n| self.lookup_fresh_node_delay(profile_id, n)),
+            manual_node: rec.manual_node.clone(),
+            auto_node: rec.auto_node.clone(),
+            message: Some("正在为你选择合适的节点".to_string()),
+            last_switched_at: rec.last_auto_switch_at,
+        });
+
+        let metrics = self.delay_tester.get_candidate_metrics(profile_id);
+        let now_ms = Utc::now().timestamp_millis();
+        let cooldown_ref = if ignore_cooldown {
+            None
+        } else {
+            rec.last_auto_switch_at
+        };
+
+        let decision = match evaluate_best_node(
+            &eligible_nodes,
+            &metrics,
+            rec.auto_node.as_deref(),
+            cooldown_ref,
+            now_ms,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if trigger_test_if_missing
+                    && matches!(
+                        err,
+                        AutoSelectError::NoValidMeasurements | AutoSelectError::AllMeasurementsExpired
+                    )
+                    && !eligible_nodes.is_empty()
+                {
+                    let _ = self.delay_tester.schedule_auto_test(profile_id, 5000);
+                    let snap = ProfileSelectionSnapshot {
+                        profile_id: profile_id.to_string(),
+                        mode: "auto".to_string(),
+                        auto_status: "waiting_for_test".to_string(),
+                        target_group: Some(target_group),
+                        active_node: rec.auto_node.clone(),
+                        active_node_delay_ms: None,
+                        manual_node: rec.manual_node.clone(),
+                        auto_node: rec.auto_node.clone(),
+                        message: Some("正在测速，完成后将自动选择".to_string()),
+                        last_switched_at: rec.last_auto_switch_at,
+                    };
+                    self.publish_selection_snapshot(snap.clone());
+                    return Ok(snap);
+                }
+
+                let snap = ProfileSelectionSnapshot {
+                    profile_id: profile_id.to_string(),
+                    mode: "auto".to_string(),
+                    auto_status: "no_available".to_string(),
+                    target_group: Some(target_group),
+                    active_node: rec.auto_node.clone(),
+                    active_node_delay_ms: None,
+                    manual_node: rec.manual_node.clone(),
+                    auto_node: rec.auto_node.clone(),
+                    message: Some("当前没有可用节点，请检查订阅或测速结果".to_string()),
+                    last_switched_at: rec.last_auto_switch_at,
+                };
+                self.publish_selection_snapshot(snap.clone());
+                return Ok(snap);
+            }
+        };
+
+        // Guard: if user switched to manual, deleted profile, or changed mode during evaluation, abort!
+        if self.current_selection_generation(profile_id) != start_gen
+            || self.ensure_profile_selection_record(profile_id).mode != "auto"
+        {
+            return Ok(self.get_profile_selection_state(profile_id));
+        }
+
+        // Apply to Mihomo API if currently connected to this exact profile
+        let live_api = {
+            let guard = self.session.lock().await;
+            guard
+                .as_ref()
+                .filter(|s| s.profile_id == profile_id)
+                .map(|s| s.api.clone())
+        };
+
+        if let Some(api) = live_api {
+            let needs_api_switch = if decision.kept_current {
+                // Verify Mihomo actually has `decision.selected_node` active right now
+                api.get_single_proxy(&target_group)
+                    .await
+                    .ok()
+                    .and_then(|g| g.now)
+                    .as_deref()
+                    != Some(decision.selected_node.as_str())
+            } else {
+                true
+            };
+
+            if needs_api_switch {
+                if let Err(err) = api.select_proxy(&target_group, &decision.selected_node).await {
+                    let _ = logs_repo::append_log(
+                        &self.db,
+                        "warning",
+                        "core",
+                        &format!(
+                            "自动切换节点至「{}」失败（已保留当前连接）：{}",
+                            decision.selected_node, err.message
+                        ),
+                    );
+                    let snap = ProfileSelectionSnapshot {
+                        profile_id: profile_id.to_string(),
+                        mode: "auto".to_string(),
+                        auto_status: "switch_failed".to_string(),
+                        target_group: Some(target_group),
+                        active_node: rec.auto_node.clone(),
+                        active_node_delay_ms: rec
+                            .auto_node
+                            .as_deref()
+                            .and_then(|n| self.lookup_fresh_node_delay(profile_id, n)),
+                        manual_node: rec.manual_node.clone(),
+                        auto_node: rec.auto_node.clone(),
+                        message: Some("节点切换失败，已保留当前连接".to_string()),
+                        last_switched_at: rec.last_auto_switch_at,
+                    };
+                    self.publish_selection_snapshot(snap.clone());
+                    return Ok(snap);
+                }
+            }
+        }
+
+        // Final generation guard after async API call: manual override ALWAYS wins!
+        if self.current_selection_generation(profile_id) != start_gen
+            || self.ensure_profile_selection_record(profile_id).mode != "auto"
+        {
+            return Ok(self.get_profile_selection_state(profile_id));
+        }
+
+        let switched_ts = if decision.kept_current {
+            rec.last_auto_switch_at.unwrap_or(now_ms)
+        } else {
+            now_ms
+        };
+        let updated_rec = PersistedProfileSelectionMode {
+            mode: "auto".to_string(),
+            target_group: Some(target_group.clone()),
+            manual_node: rec.manual_node.clone(),
+            auto_node: Some(decision.selected_node.clone()),
+            last_auto_switch_at: Some(switched_ts),
+            updated_at: now_ms,
+        };
+        self.persist_selection_record(profile_id, updated_rec);
+
+        if !decision.kept_current {
+            let _ = logs_repo::append_log(
+                &self.db,
+                "info",
+                "core",
+                &format!("自动选择最优节点：{}", decision.reason),
+            );
+        }
+
+        let snap = ProfileSelectionSnapshot {
+            profile_id: profile_id.to_string(),
+            mode: "auto".to_string(),
+            auto_status: "selected".to_string(),
+            target_group: Some(target_group),
+            active_node: Some(decision.selected_node.clone()),
+            active_node_delay_ms: Some(decision.delay_ms),
+            manual_node: rec.manual_node,
+            auto_node: Some(decision.selected_node.clone()),
+            message: Some(format!("已选择 {}", decision.selected_node)),
+            last_switched_at: Some(switched_ts),
+        };
+        self.publish_selection_snapshot(snap.clone());
+        Ok(snap)
+    }
+
+    /// Marks a profile as explicitly `manual` when user picks a node offline (disconnected).
+    pub fn record_manual_offline_selection(
+        &self,
+        profile_id: &str,
+        group_name: &str,
+        selected_node: &str,
+    ) -> AppResult<ProfileSelectionSnapshot> {
+        self.config_mgr
+            .save_proxy_selection(profile_id, group_name, selected_node)?;
+        self.bump_selection_generation(profile_id);
+        let mut rec = self.ensure_profile_selection_record(profile_id);
+        rec.mode = "manual".to_string();
+        rec.target_group = Some(group_name.to_string());
+        rec.manual_node = Some(selected_node.to_string());
+        rec.updated_at = Utc::now().timestamp_millis();
+        self.persist_selection_record(profile_id, rec.clone());
+
+        let delay = self.lookup_fresh_node_delay(profile_id, selected_node);
+        let snap = ProfileSelectionSnapshot {
+            profile_id: profile_id.to_string(),
+            mode: "manual".to_string(),
+            auto_status: "manual".to_string(),
+            target_group: Some(group_name.to_string()),
+            active_node: Some(selected_node.to_string()),
+            active_node_delay_ms: delay,
+            manual_node: Some(selected_node.to_string()),
+            auto_node: rec.auto_node,
+            message: Some("当前使用手动选择".to_string()),
+            last_switched_at: rec.last_auto_switch_at,
+        };
+        self.publish_selection_snapshot(snap.clone());
+        Ok(snap)
     }
 
     // --- Live Proxy Control Methods ---
@@ -1032,25 +1742,50 @@ impl ProxyCore {
 
     pub async fn select_live_proxy(&self, group_name: &str, node_name: &str) -> AppResult<()> {
         let (api, profile_id) = self.require_active_api().await?;
+        // User manual selection immediately takes priority over auto-select!
+        self.bump_selection_generation(&profile_id);
         api.select_proxy(group_name, node_name).await?;
 
         self.config_mgr
             .save_proxy_selection(&profile_id, group_name, node_name)?;
+
+        let mut rec = self.ensure_profile_selection_record(&profile_id);
+        rec.mode = "manual".to_string();
+        rec.target_group = Some(group_name.to_string());
+        rec.manual_node = Some(node_name.to_string());
+        rec.updated_at = Utc::now().timestamp_millis();
+        self.persist_selection_record(&profile_id, rec.clone());
 
         let groups = build_live_groups(&api, &profile_id, &self.config_mgr)
             .await
             .unwrap_or_default();
         let mode = self.get_state().mode;
         let active_node = resolve_active_node_label(&mode, &groups);
+        let active_delay = self.lookup_fresh_node_delay(&profile_id, node_name);
         self.update_state(|s| {
             s.active_node = active_node;
+            s.active_node_delay_ms = active_delay;
+            s.selection_mode = "manual".to_string();
+        });
+
+        self.publish_selection_snapshot(ProfileSelectionSnapshot {
+            profile_id: profile_id.clone(),
+            mode: "manual".to_string(),
+            auto_status: "manual".to_string(),
+            target_group: Some(group_name.to_string()),
+            active_node: Some(node_name.to_string()),
+            active_node_delay_ms: active_delay,
+            manual_node: Some(node_name.to_string()),
+            auto_node: rec.auto_node,
+            message: Some("当前使用手动选择".to_string()),
+            last_switched_at: rec.last_auto_switch_at,
         });
 
         let _ = logs_repo::append_log(
             &self.db,
             "info",
             "core",
-            &format!("策略组「{group_name}」已切换节点：{node_name}"),
+            &format!("手动切换策略组「{group_name}」节点：{node_name}"),
         );
         Ok(())
     }

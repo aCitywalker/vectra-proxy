@@ -12,9 +12,11 @@ import type {
   PlatformCapabilities,
   ProfileDelayTaskSnapshot,
   ProfileItem,
+  ProfileSelectionSnapshot,
   ProxyGroup,
   ProxyMode,
   RuleEntry,
+  SelectionMode,
   SystemProxyStatus,
   ThemePreference,
   TrafficEventPayload,
@@ -46,6 +48,7 @@ import {
   apiGetLiveRules,
   apiGetProfileNodesPreview,
   apiGetProxySelections,
+  apiGetSelectionStates,
   apiGetSettings,
   apiGetSystemProxyStatus,
   apiGetTrafficSnapshot,
@@ -68,10 +71,12 @@ import {
   apiSetActiveProfile,
   apiSetAutostartEnabled,
   apiSetLiveProxyMode,
+  apiSetSelectionMode,
   apiSetSystemProxyEnabled,
   apiSetTunModeEnabled,
   apiStartProfileDelayTest,
   apiTestProfileNodeDelay,
+  apiTriggerAutoSelectNow,
   apiUpdateAllProfiles,
   apiUpdateProfile,
   apiUpdateSettings,
@@ -81,6 +86,7 @@ import {
   isTauriRuntime,
   onCoreLog,
   onDelayUpdate,
+  onSelectionChanged,
   onStateChanged,
   onTrafficTick,
   pickExportFullBackupPath,
@@ -186,6 +192,9 @@ export const useVectraStore = defineStore('vectra', () => {
   const lastError = ref<string | null>(null)
   const recoveryNotice = ref<string | null>(null)
   const liveActiveNode = ref<string | null>(null)
+  const liveActiveNodeDelayMs = ref<number | null>(null)
+  const liveSelectionMode = ref<SelectionMode>('auto')
+  const switchingSelectionMode = ref(false)
 
   const traffic = ref<TrafficSnapshot>({
     upSpeed: 0,
@@ -201,6 +210,7 @@ export const useVectraStore = defineStore('vectra', () => {
 
   const profiles = ref<ProfileItem[]>([])
   const delayTasksByProfile = ref<Record<string, ProfileDelayTaskSnapshot>>({})
+  const selectionStatesByProfile = ref<Record<string, ProfileSelectionSnapshot>>({})
   const proxyGroups = ref<ProxyGroup[]>([])
   const activeGroupName = ref<string>('')
   const rules = ref<RuleEntry[]>([])
@@ -235,14 +245,46 @@ export const useVectraStore = defineStore('vectra', () => {
     () => activeProfileDelayTask.value?.status === 'running',
   )
 
+  const activeProfileSelection = computed<ProfileSelectionSnapshot | null>(() => {
+    const pid =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (!pid) return null
+    return selectionStatesByProfile.value[pid] ?? null
+  })
+
+  const currentSelectionMode = computed<SelectionMode>(() => {
+    return activeProfileSelection.value?.mode ?? liveSelectionMode.value
+  })
+
   const primaryGroup = computed(() => proxyGroups.value[0] ?? null)
 
   const activeNodeName = computed(() => {
     if (proxyMode.value === 'direct') return '直连（Direct）'
+    if (activeProfileSelection.value?.activeNode) return activeProfileSelection.value.activeNode
     if (status.value === 'Connected' && liveActiveNode.value) return liveActiveNode.value
     if (primaryGroup.value?.selected) return primaryGroup.value.selected
-    if (activeProfile.value) return `${activeProfile.value.name}（未连接）`
+    if (activeProfile.value) return '待测速确定节点'
     return '尚未添加订阅配置'
+  })
+
+  const activeNodeDelayMs = computed<number | null>(() => {
+    if (proxyMode.value === 'direct') return null
+    const sel = activeProfileSelection.value
+    if (sel?.activeNodeDelayMs != null) return sel.activeNodeDelayMs
+    const nodeName = activeNodeName.value
+    const pid =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (pid) {
+      const entry = delayTasksByProfile.value[pid]?.results[nodeName]
+      if (entry && entry.status === 'ok' && entry.delayMs != null) {
+        return entry.delayMs
+      }
+    }
+    return liveActiveNodeDelayMs.value
   })
 
   function pushToast(text: string, tone: ToastItem['tone'] = 'info') {
@@ -295,6 +337,10 @@ export const useVectraStore = defineStore('vectra', () => {
     activeMixedPort.value = snap.mixedPort
     runningProfileId.value = snap.activeProfileId
     liveActiveNode.value = snap.activeNode
+    liveActiveNodeDelayMs.value = snap.activeNodeDelayMs
+    if (snap.selectionMode) {
+      liveSelectionMode.value = snap.selectionMode
+    }
     proxyMode.value = snap.mode
     connectedSince.value = snap.connectedSince
     lastError.value = snap.error
@@ -397,6 +443,30 @@ export const useVectraStore = defineStore('vectra', () => {
         }
       })
     })
+  }
+
+  function applySelectionSnapshot(snap: ProfileSelectionSnapshot) {
+    selectionStatesByProfile.value = {
+      ...selectionStatesByProfile.value,
+      [snap.profileId]: snap,
+    }
+    const displayedProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id ?? null
+    if (displayedProfileId && displayedProfileId === snap.profileId) {
+      liveSelectionMode.value = snap.mode
+      if (snap.activeNode) {
+        liveActiveNode.value = snap.activeNode
+      }
+      liveActiveNodeDelayMs.value = snap.activeNodeDelayMs
+      if (snap.targetGroup && snap.activeNode) {
+        const grp = proxyGroups.value.find((g) => g.name === snap.targetGroup)
+        if (grp && grp.nodes.some((n) => n.name === snap.activeNode)) {
+          grp.selected = snap.activeNode
+        }
+      }
+    }
   }
 
   function applyDelaySnapshot(snap: ProfileDelayTaskSnapshot) {
@@ -539,6 +609,7 @@ export const useVectraStore = defineStore('vectra', () => {
             onStateChanged((snap) => applyStateSnapshot(snap)),
             onTrafficTick((tick) => applyTrafficPayload(tick)),
             onDelayUpdate((snap) => applyDelaySnapshot(snap)),
+            onSelectionChanged((snap) => applySelectionSnapshot(snap)),
             onCoreLog((entry) => {
               logs.value.push(entry)
               if (logs.value.length > 1000) {
@@ -548,21 +619,35 @@ export const useVectraStore = defineStore('vectra', () => {
           ])
         }
 
-        const [loadedSettings, loadedProfiles, dataDir, connState, trafficSnap, delaySnaps] =
-          await Promise.all([
-            apiGetSettings(),
-            apiListProfiles(),
-            apiGetDataDir(),
-            apiGetConnectionState(),
-            apiGetTrafficSnapshot(),
-            apiGetDelayTestSnapshots().catch(() => [] as ProfileDelayTaskSnapshot[]),
-          ])
+        const [
+          loadedSettings,
+          loadedProfiles,
+          dataDir,
+          connState,
+          trafficSnap,
+          delaySnaps,
+          selSnaps,
+        ] = await Promise.all([
+          apiGetSettings(),
+          apiListProfiles(),
+          apiGetDataDir(),
+          apiGetConnectionState(),
+          apiGetTrafficSnapshot(),
+          apiGetDelayTestSnapshots().catch(() => [] as ProfileDelayTaskSnapshot[]),
+          apiGetSelectionStates().catch(() => [] as ProfileSelectionSnapshot[]),
+        ])
 
         const delayMap: Record<string, ProfileDelayTaskSnapshot> = {}
         delaySnaps.forEach((s) => {
           delayMap[s.profileId] = s
         })
         delayTasksByProfile.value = delayMap
+
+        const selMap: Record<string, ProfileSelectionSnapshot> = {}
+        selSnaps.forEach((s) => {
+          selMap[s.profileId] = s
+        })
+        selectionStatesByProfile.value = selMap
 
         settings.value = {
           ...loadedSettings,
@@ -850,12 +935,54 @@ export const useVectraStore = defineStore('vectra', () => {
     }
   }
 
+  async function setSelectionMode(mode: SelectionMode) {
+    const targetProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (!targetProfileId) return
+    if (!isTauriRuntime()) {
+      liveSelectionMode.value = mode
+      return
+    }
+    if (switchingSelectionMode.value) return
+    switchingSelectionMode.value = true
+    try {
+      const snap = await apiSetSelectionMode(targetProfileId, mode)
+      applySelectionSnapshot(snap)
+      await refreshLogsFromBackend()
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '切换节点选择模式失败'), 'error')
+    } finally {
+      switchingSelectionMode.value = false
+    }
+  }
+
+  async function triggerAutoSelectNow() {
+    const targetProfileId =
+      status.value === 'Connected' && runningProfileId.value
+        ? runningProfileId.value
+        : activeProfile.value?.id
+    if (!targetProfileId || !isTauriRuntime()) return
+    switchingSelectionMode.value = true
+    try {
+      const snap = await apiTriggerAutoSelectNow(targetProfileId)
+      applySelectionSnapshot(snap)
+    } catch (err) {
+      pushToast(extractErrorMessage(err, '执行自动选择失败'), 'error')
+    } finally {
+      switchingSelectionMode.value = false
+    }
+  }
+
   async function selectProxy(groupName: string, nodeName: string) {
     const group = proxyGroups.value.find((g) => g.name === groupName)
-    if (!group || group.selected === nodeName) return
+    if (!group) return
+    if (group.selected === nodeName && currentSelectionMode.value === 'manual') return
 
     if (!isTauriRuntime()) {
       group.selected = nodeName
+      liveSelectionMode.value = 'manual'
       return
     }
 
@@ -864,7 +991,6 @@ export const useVectraStore = defineStore('vectra', () => {
         await apiSelectLiveProxy(groupName, nodeName)
         group.selected = nodeName
         await refreshLogsFromBackend()
-        pushToast(`内核已切换至节点：${nodeName}`, 'success')
       } catch (err) {
         pushToast(extractErrorMessage(err, '切换节点失败'), 'error')
       }
@@ -872,7 +998,6 @@ export const useVectraStore = defineStore('vectra', () => {
       try {
         await apiSaveProxySelection(activeProfile.value.id, groupName, nodeName)
         group.selected = nodeName
-        pushToast(`已保存节点偏好（启动连接后生效）：${nodeName}`, 'info')
       } catch (err) {
         pushToast(extractErrorMessage(err, '保存节点选择失败'), 'error')
       }
@@ -1188,6 +1313,9 @@ export const useVectraStore = defineStore('vectra', () => {
       const nextMap = { ...delayTasksByProfile.value }
       delete nextMap[id]
       delayTasksByProfile.value = nextMap
+      const nextSel = { ...selectionStatesByProfile.value }
+      delete nextSel[id]
+      selectionStatesByProfile.value = nextSel
       await Promise.all([loadOfflineProfileNodes(), refreshLogsFromBackend()])
       pushToast('已删除配置及对应本地文件', 'info')
     } catch (err) {
@@ -1359,11 +1487,16 @@ export const useVectraStore = defineStore('vectra', () => {
     profiles,
     activeProfile,
     delayTasksByProfile,
+    selectionStatesByProfile,
     activeProfileDelayTask,
+    activeProfileSelection,
+    currentSelectionMode,
+    switchingSelectionMode,
     isTestingActiveProfile,
     proxyGroups,
     activeGroupName,
     activeNodeName,
+    activeNodeDelayMs,
     rules,
     connections,
     connectionsTotalDown,
@@ -1386,6 +1519,8 @@ export const useVectraStore = defineStore('vectra', () => {
     toggleConnection,
     restartCore,
     setProxyMode,
+    setSelectionMode,
+    triggerAutoSelectNow,
     selectProxy,
     testSingleNodeDelay,
     testGroupDelays,

@@ -12,6 +12,7 @@ const KEY_LAST_CORE_PROC: &str = "last_core_process";
 const KEY_HISTORY_TRAFFIC: &str = "history_traffic_totals";
 const KEY_CORE_FINGERPRINT: &str = "core_binary_fingerprint";
 const KEY_SYSPROXY_BACKUP: &str = "system_proxy_backup";
+const KEY_SELECTION_MODES: &str = "profile_selection_modes";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,12 +55,22 @@ pub struct SystemProxySnapshot {
 
 /// Persisted ownership record so Vectra only restores proxy settings it actually wrote,
 /// never silently overwriting changes made by the user or another program.
+/// Per-profile persisted node selection mode (`auto` vs `manual`) and remembered nodes.
+/// Stored cleanly inside existing `runtime_state` key-value table (zero destructive DB migration).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SystemProxyBackup {
-    pub original: SystemProxySnapshot,
-    pub vectra_applied_server: String,
-    pub dirty: bool,
+pub struct PersistedProfileSelectionMode {
+    /// `"auto"` or `"manual"`
+    pub mode: String,
+    #[serde(default)]
+    pub target_group: Option<String>,
+    #[serde(default)]
+    pub manual_node: Option<String>,
+    #[serde(default)]
+    pub auto_node: Option<String>,
+    #[serde(default)]
+    pub last_auto_switch_at: Option<i64>,
+    #[serde(default)]
     pub updated_at: i64,
 }
 
@@ -190,6 +201,50 @@ pub fn load_sysproxy_backup(db: &Database) -> AppResult<Option<SystemProxyBackup
         Some(json) => Ok(serde_json::from_str(&json).ok()),
         None => Ok(None),
     }
+}
+
+/// Persisted ownership record so Vectra only restores proxy settings it actually wrote,
+/// never silently overwriting changes made by the user or another program.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemProxyBackup {
+    pub original: SystemProxySnapshot,
+    pub vectra_applied_server: String,
+    pub dirty: bool,
+    pub updated_at: i64,
+}
+
+pub fn load_all_selection_modes(
+    db: &Database,
+) -> AppResult<std::collections::HashMap<String, PersistedProfileSelectionMode>> {
+    match get_raw(db, KEY_SELECTION_MODES)? {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(std::collections::HashMap::new()),
+    }
+}
+
+pub fn save_profile_selection_mode(
+    db: &Database,
+    profile_id: &str,
+    record: &PersistedProfileSelectionMode,
+) -> AppResult<()> {
+    let mut map = load_all_selection_modes(db)?;
+    map.insert(profile_id.to_string(), record.clone());
+    let json = serde_json::to_string(&map).map_err(|e| {
+        AppError::with_detail("STATE_SERIALIZE_FAILED", "序列化节点选择模式失败", e.to_string())
+    })?;
+    set_raw(db, KEY_SELECTION_MODES, &json)
+}
+
+pub fn remove_profile_selection_mode(db: &Database, profile_id: &str) -> AppResult<()> {
+    let mut map = load_all_selection_modes(db)?;
+    if map.remove(profile_id).is_some() {
+        let json = serde_json::to_string(&map).map_err(|e| {
+            AppError::with_detail("STATE_SERIALIZE_FAILED", "清理节点选择模式失败", e.to_string())
+        })?;
+        set_raw(db, KEY_SELECTION_MODES, &json)?;
+    }
+    Ok(())
 }
 
 pub fn clear_sysproxy_backup(db: &Database) -> AppResult<()> {

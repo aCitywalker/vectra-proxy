@@ -60,7 +60,10 @@ impl From<&ProfileRecord> for ProfileDto {
             id: r.id.clone(),
             name: r.name.clone(),
             source_type: r.source_type.clone(),
-            url_masked: r.url_masked.clone(),
+            url_masked: r
+                .url_masked
+                .as_deref()
+                .map(crate::utils::redact::mask_url),
             file_name: r.file_name.clone(),
             node_count: r.node_count,
             is_active: r.is_active,
@@ -129,7 +132,7 @@ impl Default for AppSettings {
             auto_connect_on_start: false,
             language: "zh-CN".to_string(),
             theme: "system".to_string(),
-            system_proxy: false,
+            system_proxy: true,
             tun_mode: false,
             mixed_port: 7897,
             http_port: 7898,

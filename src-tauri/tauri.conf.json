@@ -38,6 +38,7 @@
     "licenseFile": "../LICENSE",
     "resources": {
       "resources/core/mihomo.exe": "core/mihomo.exe",
+      "resources/core/geoip.metadb": "core/geoip.metadb",
       "../LICENSE": "licenses/VECTRA-MIT-LICENSE.txt",
       "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
       "../licenses/GPL-3.0.txt": "licenses/MIHOMO-GPL-3.0.txt",

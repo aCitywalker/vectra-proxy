@@ -1,7 +1,8 @@
 use sha2::{Digest, Sha256};
 use url::Url;
 
-/// Masks userinfo and query parameters in a subscription URL so secrets never appear in UI or logs.
+/// Masks userinfo, secret-looking URL path tokens (e.g. `/link/<token>`, `/newlook/<hex32>`),
+/// and query parameters in a subscription URL so secrets never appear in UI or logs.
 pub fn mask_url(raw: &str) -> String {
     let trimmed = raw.trim();
     match Url::parse(trimmed) {
@@ -14,7 +15,7 @@ pub fn mask_url(raw: &str) -> String {
             } else {
                 ""
             };
-            let path = parsed.path();
+            let path = mask_secret_path_segments(parsed.path());
             let query = if parsed.query().is_some() { "?***" } else { "" };
             format!("{scheme}://{auth}{host}{port}{path}{query}")
         }
@@ -26,6 +27,93 @@ pub fn mask_url(raw: &str) -> String {
             }
         }
     }
+}
+
+fn mask_secret_path_segments(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return path.to_string();
+    }
+    let raw_segments: Vec<&str> = path.split('/').collect();
+    let mut masked_segments: Vec<String> = Vec::with_capacity(raw_segments.len());
+    let mut prev_lower = String::new();
+
+    for seg in raw_segments {
+        if seg.is_empty() {
+            masked_segments.push(String::new());
+            continue;
+        }
+        if seg.contains("***") {
+            masked_segments.push(seg.to_string());
+            prev_lower = seg.to_ascii_lowercase();
+            continue;
+        }
+
+        // Preserve short readable extensions (e.g. `.yaml`) while checking the stem
+        let (stem, ext) = match seg.rfind('.') {
+            Some(dot) if dot > 0 && seg.len() - dot <= 5 => (&seg[..dot], &seg[dot..]),
+            _ => (seg, ""),
+        };
+
+        let should_mask = is_secret_like_segment(stem, &prev_lower, !ext.is_empty());
+        if should_mask {
+            let prefix: String = stem.chars().take(4).collect();
+            masked_segments.push(format!("{prefix}***{ext}"));
+        } else {
+            masked_segments.push(seg.to_string());
+        }
+        prev_lower = seg.to_ascii_lowercase();
+    }
+
+    masked_segments.join("/")
+}
+
+fn is_secret_like_segment(stem: &str, prev_lower: &str, has_ext: bool) -> bool {
+    let len = stem.len();
+    if len < 8 {
+        return false;
+    }
+    let has_digit = stem.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = stem.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = stem.bytes().any(|b| b.is_ascii_lowercase());
+    let is_hex = stem.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let is_token_chars = stem
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+
+    if !is_token_chars {
+        return false;
+    }
+
+    // Long hex/UUID/mixed random tokens anywhere in path (e.g. 32-char hex or UUID or 16+ char random token)
+    if len >= 16 && (is_hex || (has_digit && (has_lower || has_upper)) || (has_upper && has_lower))
+    {
+        return true;
+    }
+
+    // Medium-length tokens immediately following common subscription path prefixes
+    let after_sub_prefix = matches!(
+        prev_lower,
+        "link"
+            | "sub"
+            | "subscribe"
+            | "s"
+            | "newlook"
+            | "token"
+            | "get"
+            | "clash"
+            | "api"
+            | "v1"
+            | "v2"
+    );
+    if !has_ext
+        && after_sub_prefix
+        && len >= 8
+        && ((has_digit && (has_lower || has_upper)) || (has_upper && has_lower) || is_hex)
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Computes a deterministic SHA-256 fingerprint of a normalized URL for duplicate detection
@@ -137,6 +225,28 @@ mod tests {
         assert_eq!(masked, "https://***@sub.example.com:8443/api/v1?***");
         assert!(!masked.contains("topsecret"));
         assert!(!masked.contains("xyz123"));
+    }
+
+    #[test]
+    fn masks_path_based_subscription_tokens_idempotently() {
+        let sdk = "https://sdk.1maxai.com/newlook/fc850252a80da2c7ced82967f8fe2f96";
+        let masked_sdk = mask_url(sdk);
+        assert_eq!(masked_sdk, "https://sdk.1maxai.com/newlook/fc85***");
+        assert!(!masked_sdk.contains("a80da2c7ced82967"));
+        // Idempotent when re-applied to an already-masked URL
+        assert_eq!(mask_url(&masked_sdk), masked_sdk);
+
+        let link = "https://example.one/link/Znwmpm8IwsLaUqga?clash=1";
+        let masked_link = mask_url(link);
+        assert_eq!(masked_link, "https://example.one/link/Znwm***?***");
+        assert!(!masked_link.contains("IwsLaUqga"));
+        assert_eq!(mask_url(&masked_link), masked_link);
+
+        // Plain non-secret filenames remain readable
+        assert_eq!(
+            mask_url("https://sub.example.com/plain.yaml"),
+            "https://sub.example.com/plain.yaml"
+        );
     }
 
     #[test]

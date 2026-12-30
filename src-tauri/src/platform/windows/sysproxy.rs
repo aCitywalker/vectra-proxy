@@ -92,16 +92,16 @@ impl WindowsRegistryProxy {
         Ok(())
     }
 
-    /// Applies Vectra's local loopback HTTP/SOCKS proxy while preserving any existing `AutoConfigURL`?
-    /// Note: When enabling explicit HTTP proxy on Windows, we keep `AutoConfigURL` untouched if absent
-    /// (and always preserve its original value in the backup snapshot for exact restoration!).
+    /// Applies Vectra's local loopback HTTP/SOCKS proxy and temporarily clears `AutoConfigURL` (PAC)
+    /// because Windows/Chromium prioritizes PAC scripts over `ProxyServer`. The original
+    /// `AutoConfigURL` (if any) is safely preserved inside `SystemProxyBackup.original` and restored
+    /// verbatim on disconnect or recovery.
     pub fn apply_vectra_proxy(&self, server_addr: &str) -> AppResult<()> {
-        let existing = self.read_snapshot()?;
         let next = SystemProxySnapshot {
             proxy_enable: true,
             proxy_server: Some(server_addr.to_string()),
             proxy_override: Some(DEFAULT_PROXY_OVERRIDE.to_string()),
-            auto_config_url: existing.auto_config_url,
+            auto_config_url: None,
         };
         self.write_snapshot(&next)
     }

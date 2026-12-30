@@ -30,7 +30,7 @@ Vectra integrates or references independent third-party components under their o
 
 ---
 
-## 3. Optional Windows TUN Driver Library
+## 3. Optional Windows TUN Driver Library & Bundled GeoIP Database
 
 ### Wintun (WireGuard LLC)
 - **Role**: Official signed Windows Layer-3 TUN driver library (`wintun.dll`), invoked solely via its public C API by the external proxy core when TUN mode is enabled.
@@ -38,6 +38,11 @@ Vectra integrates or references independent third-party components under their o
 - **Official Zip SHA-256**: `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`
 - **License**: WireGuard Prebuilt Binary Distribution License ([licenses/WINTUN-LICENSE.txt](licenses/WINTUN-LICENSE.txt), bundled in installer as `licenses\WINTUN-LICENSE.txt`).
 - **Upstream Website**: https://www.wintun.net/
+
+### MetaCubeX GeoIP Database (`geoip.metadb`)
+- **Role**: Offline GeoIP database bundled into `<INSTALL_DIR>\core\geoip.metadb` so `GEOIP,CN` rules evaluate cleanly on first launch without requiring direct GitHub access.
+- **SHA-256**: `a36c3a86af84f2d10c76dd05c96b77fb71b30ea7aa67ea906bbc699caf65b414`
+- **Upstream Repository**: https://github.com/MetaCubeX/meta-rules-dat (derived from MaxMind GeoLite2 / CC-BY-SA-4.0 / upstream data notices).
 
 ---
 

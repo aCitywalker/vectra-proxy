@@ -27,13 +27,19 @@ describe('format utilities', () => {
     expect(formatDuration(3661)).toBe('01:01:01')
   })
 
-  it('masks sensitive query parameters and credentials in subscription URLs', () => {
+  it('masks sensitive query parameters, path tokens, and credentials in subscription URLs', () => {
     expect(
       maskSubscriptionUrl('https://user:secret@sub.example.com/api/sub?token=abc123&flag=1'),
     ).toBe('https://***@sub.example.com/api/sub?***')
     expect(maskSubscriptionUrl('https://sub.example.com/plain.yaml')).toBe(
       'https://sub.example.com/plain.yaml',
     )
+    expect(
+      maskSubscriptionUrl('https://sdk.1maxai.com/newlook/fc850252a80da2c7ced82967f8fe2f96'),
+    ).toBe('https://sdk.1maxai.com/newlook/fc85***')
+    expect(
+      maskSubscriptionUrl('https://example.one/link/Znwmpm8IwsLaUqga?clash=1'),
+    ).toBe('https://example.one/link/Znwm***?***')
   })
 
   it('formats local date-times and preserves explicit empty placeholders', () => {

@@ -265,6 +265,26 @@ async fn test_real_mihomo_lifecycle_isolation_auth_nodes_delay_traffic_connectio
         "DeadNodeB"
     );
 
+    // Verify switching to Global mode syncs Mihomo's GLOBAL group to DeadNodeB (NOT stuck on DIRECT)
+    core.set_live_mode("global")
+        .await
+        .expect("switch to global mode");
+    let rt_doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&runtime_yaml_text).unwrap();
+    let api_secret = rt_doc["secret"].as_str().unwrap().to_string();
+    let good_api = MihomoApiClient::new(ctrl_port, api_secret).unwrap();
+    let global_proxy = good_api
+        .get_single_proxy("GLOBAL")
+        .await
+        .expect("query GLOBAL group");
+    assert_eq!(
+        global_proxy.now.as_deref(),
+        Some("DeadNodeB"),
+        "GLOBAL group must sync with active selected node so Global mode actually routes through it"
+    );
+    core.set_live_mode("rule")
+        .await
+        .expect("restore rule mode");
+
     // Switch back to DIRECT for real loopback proxy forwarding & delay test
     core.select_live_proxy("Proxy", "DIRECT")
         .await

@@ -32,6 +32,9 @@ resources/core/*.metadb
 src-tauri/resources/core/*.exe
 src-tauri/resources/core/*.dll
 src-tauri/resources/core/*.zip
+src-tauri/resources/core/*.metadb
+src-tauri/resources/core/*.mmdb
+src-tauri/resources/core/*.dat
 
 # Logs & temporary files
 logs/

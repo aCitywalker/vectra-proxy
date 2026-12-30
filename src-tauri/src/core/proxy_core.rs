@@ -430,6 +430,7 @@ impl ProxyCore {
         let inputs = self.config_mgr.get_active_runtime_inputs()?;
         let secret = get_or_create_api_secret(&self.db, self.secrets.as_ref())?;
         let controller_port = find_free_loopback_port(19090)?;
+        self.paths.ensure_geodata_in_dir(&self.paths.runtime_dir);
         let built = RuntimeConfigBuilder::build(&inputs, controller_port, &secret, false)?;
         RuntimeConfigBuilder::validate_with_mihomo(
             &self.paths.core_exe_path(),
@@ -717,7 +718,8 @@ impl ProxyCore {
             let _ = logs_repo::append_log(&self.db, "info", "app", notice);
         }
 
-        // 6. Run Mihomo pre-flight check (`-t`)
+        // 6. Ensure bundled geoip.metadb is present offline & run Mihomo pre-flight check (`-t`)
+        self.paths.ensure_geodata_in_dir(&self.paths.runtime_dir);
         if let Err(e) = RuntimeConfigBuilder::validate_with_mihomo(
             &self.paths.core_exe_path(),
             &self.paths.runtime_dir,
@@ -838,6 +840,7 @@ impl ProxyCore {
                 ) {
                     Ok(decision) => {
                         if api.select_proxy(&target_group, &decision.selected_node).await.is_ok() {
+                            sync_global_group(&api, &target_group, &decision.selected_node).await;
                             resolved_auto_delay = Some(decision.delay_ms);
                             let mut updated = persisted_sel_mode.clone();
                             updated.target_group = Some(target_group.clone());
@@ -862,14 +865,32 @@ impl ProxyCore {
                     Err(_) => {
                         // No fresh/valid measurements yet (e.g., right after app restart):
                         // do NOT trust stale measurements; trigger a fresh delay test on the live API!
+                        sync_global_group(&api, &target_group, &target_group).await;
                         need_fresh_auto_test = true;
                     }
                 }
             }
         } else {
             // Manual mode: strictly apply user's persisted manual selections
+            let primary_target = self
+                .resolve_profile_selector_target(&inputs.profile_id)
+                .ok()
+                .map(|(g, _)| g);
+            let mut global_synced = false;
             for (group_name, selected_node) in &inputs.saved_selections {
-                let _ = api.select_proxy(group_name, selected_node).await;
+                if api.select_proxy(group_name, selected_node).await.is_ok()
+                    && primary_target.as_deref() == Some(group_name.as_str())
+                {
+                    sync_global_group(&api, group_name, selected_node).await;
+                    global_synced = true;
+                }
+            }
+            if !global_synced {
+                if let Some((grp, node)) = inputs.saved_selections.iter().next() {
+                    sync_global_group(&api, grp, node).await;
+                } else if let Some(ref primary) = primary_target {
+                    sync_global_group(&api, primary, primary).await;
+                }
             }
         }
 
@@ -1649,6 +1670,9 @@ impl ProxyCore {
                     self.publish_selection_snapshot(snap.clone());
                     return Ok(snap);
                 }
+                sync_global_group(&api, &target_group, &decision.selected_node).await;
+            } else {
+                sync_global_group(&api, &target_group, &decision.selected_node).await;
             }
         }
 
@@ -1745,6 +1769,7 @@ impl ProxyCore {
         // User manual selection immediately takes priority over auto-select!
         self.bump_selection_generation(&profile_id);
         api.select_proxy(group_name, node_name).await?;
+        sync_global_group(&api, group_name, node_name).await;
 
         self.config_mgr
             .save_proxy_selection(&profile_id, group_name, node_name)?;
@@ -1860,6 +1885,16 @@ impl ProxyCore {
             let groups = build_live_groups(&sess.api, &sess.profile_id, &self.config_mgr)
                 .await
                 .unwrap_or_default();
+            if mode.eq_ignore_ascii_case("global") {
+                if let Some(primary) = groups.first() {
+                    let target = if !primary.selected.is_empty() {
+                        primary.selected.as_str()
+                    } else {
+                        primary.name.as_str()
+                    };
+                    sync_global_group(&sess.api, &primary.name, target).await;
+                }
+            }
             let active_node = resolve_active_node_label(mode, &groups);
             self.update_state(|s| {
                 s.mode = mode.to_string();
@@ -2278,6 +2313,19 @@ async fn build_live_groups(
     }
 
     Ok(out)
+}
+
+/// Synchronizes Mihomo's built-in `GLOBAL` selector group with the active proxy selection so
+/// switching to Global mode (`mode: global`) routes traffic through the user's chosen node
+/// instead of silently falling back to `GLOBAL -> DIRECT`.
+async fn sync_global_group(api: &MihomoApiClient, target_group: &str, node_name: &str) {
+    if target_group.eq_ignore_ascii_case("GLOBAL") {
+        return;
+    }
+    if !node_name.is_empty() && api.select_proxy("GLOBAL", node_name).await.is_ok() {
+        return;
+    }
+    let _ = api.select_proxy("GLOBAL", target_group).await;
 }
 
 fn resolve_active_node_label(mode: &str, groups: &[LiveProxyGroup]) -> Option<String> {

@@ -111,6 +111,11 @@ fn test_sysproxy_snapshot_restore_preserves_original_proxy_pac_and_external_edit
     let st2 = mgr.enable(7898).unwrap();
     assert!(st2.enabled_by_vectra);
     assert_eq!(st2.os_proxy_server.as_deref(), Some("127.0.0.1:7898"));
+    // AutoConfigURL MUST be cleared while Vectra owns proxy so Windows/Chrome won't let old PAC override ProxyServer
+    assert!(
+        st2.os_auto_config_url.is_none(),
+        "AutoConfigURL must be cleared while Vectra system proxy is active"
+    );
 
     let (outcome2, _) = mgr.disable_if_owned().unwrap();
     assert_eq!(outcome2, RestoreOutcome::RestoredOriginal);

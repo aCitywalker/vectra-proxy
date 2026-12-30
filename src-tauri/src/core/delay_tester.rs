@@ -951,6 +951,7 @@ impl DelayTestManager {
             AppError::with_detail("PROBE_DIR_CREATE_FAILED", "创建独立测速目录失败", e.to_string())
         })?;
         let probe_yaml_path = probe_dir.join("probe.yaml");
+        self.paths.ensure_geodata_in_dir(&probe_dir);
 
         if let Err(e) = RuntimeConfigBuilder::build_probe(
             raw_yaml_path,

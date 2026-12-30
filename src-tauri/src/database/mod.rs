@@ -138,6 +138,44 @@ impl DataPaths {
     pub fn core_exe_path(&self) -> PathBuf {
         self.resolve_core_exe_path().0
     }
+
+    pub fn bundled_geoip_path(&self) -> Option<PathBuf> {
+        self.bundled_core_dir
+            .as_ref()
+            .map(|d| d.join("geoip.metadb"))
+            .filter(|p| p.exists())
+    }
+
+    /// Ensures `geoip.metadb` exists in `target_dir` (e.g. `runtime/` or an ephemeral `probe-*` dir)
+    /// by hard-linking or copying the bundled `geoip.metadb` so `GEOIP,CN,DIRECT` rules work
+    /// completely offline on fresh Windows installations without hitting GitHub.
+    pub fn ensure_geodata_in_dir(&self, target_dir: &Path) {
+        let dest = target_dir.join("geoip.metadb");
+        if fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+            return;
+        }
+        let runtime_cached = self.runtime_dir.join("geoip.metadb");
+        let source = self
+            .bundled_geoip_path()
+            .or_else(|| {
+                (target_dir != self.runtime_dir
+                    && fs::metadata(&runtime_cached).is_ok_and(|m| m.len() > 0))
+                .then_some(runtime_cached)
+            });
+
+        let Some(src) = source else {
+            return;
+        };
+        let _ = fs::create_dir_all(target_dir);
+        if fs::hard_link(&src, &dest).is_err() {
+            let tmp = dest.with_extension("metadb.tmp");
+            if fs::copy(&src, &tmp).is_ok() {
+                if fs::rename(&tmp, &dest).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
 }
 
 /// Encapsulated SQLite database handle. Only Rust backend modules may touch SQLite.

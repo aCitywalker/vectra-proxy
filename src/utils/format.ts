@@ -47,14 +47,59 @@ export function formatLocalDateTime(
 }
 
 /**
- * Masks query tokens and credentials in subscription URLs for safe UI display.
+ * Masks query tokens, path-based subscription keys, and credentials in subscription URLs
+ * for safe UI display.
  */
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl.trim())
     const maskedAuth = parsed.username ? '***@' : ''
     const maskedQuery = parsed.search ? '?***' : ''
-    return `${parsed.protocol}//${maskedAuth}${parsed.host}${parsed.pathname}${maskedQuery}`
+    const segments = parsed.pathname.split('/')
+    let prevLower = ''
+    const maskedPath = segments
+      .map((seg) => {
+        if (!seg || seg.includes('***')) {
+          if (seg) prevLower = seg.toLowerCase()
+          return seg
+        }
+        const dotIdx = seg.lastIndexOf('.')
+        const hasExt = dotIdx > 0 && seg.length - dotIdx <= 5
+        const stem = hasExt ? seg.slice(0, dotIdx) : seg
+        const ext = hasExt ? seg.slice(dotIdx) : ''
+        const isTokenChars = /^[A-Za-z0-9_-]+$/.test(stem)
+        const hasDigit = /\d/.test(stem)
+        const hasUpper = /[A-Z]/.test(stem)
+        const hasLower = /[a-z]/.test(stem)
+        const isHex = /^[0-9a-fA-F-]+$/.test(stem)
+        const afterSubPrefix = [
+          'link',
+          'sub',
+          'subscribe',
+          's',
+          'newlook',
+          'token',
+          'get',
+          'clash',
+          'api',
+          'v1',
+          'v2',
+        ].includes(prevLower)
+
+        const isSecret =
+          isTokenChars &&
+          ((stem.length >= 16 &&
+            (isHex || (hasDigit && (hasLower || hasUpper)) || (hasUpper && hasLower))) ||
+            (!hasExt &&
+              afterSubPrefix &&
+              stem.length >= 8 &&
+              ((hasDigit && (hasLower || hasUpper)) || (hasUpper && hasLower) || isHex)))
+
+        prevLower = seg.toLowerCase()
+        return isSecret ? `${stem.slice(0, 4)}***${ext}` : seg
+      })
+      .join('/')
+    return `${parsed.protocol}//${maskedAuth}${parsed.host}${maskedPath}${maskedQuery}`
   } catch {
     return rawUrl.length > 36 ? `${rawUrl.slice(0, 24)}***` : rawUrl
   }

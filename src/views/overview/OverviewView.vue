@@ -378,6 +378,24 @@ async function handleQuickUpdateSub() {
           </div>
         </div>
       </div>
+
+      <!-- Clear inline reminder if core is running but neither System Proxy nor TUN is taking over browser traffic -->
+      <div
+        v-if="store.status === 'Connected' && !store.systemProxyActive && !store.tunActive"
+        class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--status-connecting)]/40 bg-[var(--status-connecting-bg)] px-3.5 py-2 text-xs text-[var(--text-primary)]"
+      >
+        <span>
+          代理内核已就绪，但当前尚未开启「Windows 系统代理」或「TUN 模式」，浏览器流量暂未经过代理。
+        </span>
+        <button
+          type="button"
+          :disabled="store.togglingSysProxy"
+          class="cursor-pointer rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          @click="store.toggleSystemProxy(true)"
+        >
+          立即开启系统代理
+        </button>
+      </div>
     </section>
 
     <!-- Traffic Telemetry Panel -->

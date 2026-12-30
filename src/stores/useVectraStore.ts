@@ -115,7 +115,7 @@ const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   autoConnectOnStart: false,
   language: 'zh-CN',
   theme: 'system',
-  systemProxy: false,
+  systemProxy: true,
   tunMode: false,
   mixedPort: 7897,
   httpPort: 7898,
